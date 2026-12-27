@@ -1,3 +1,11 @@
+> **Heliostat Engine Branch (`heliostat`)** — This fork tracks upstream [Basalt](https://basaltllm.com) (MIT, by Jesús Gulfo) with focused `sm_120` Blackwell patches powering **[Heliostat](https://github.com/jiwangyihao/heliostat)**'s single-GPU `DeepSeek-V4.1-Flash` stack:
+> - `01-external-engram` · External `IQ4_NL` Engram table support (`103 GiB` tmpfs)
+> - `02-telemetry` · Live MoE expert residency & PCIe transfer telemetry
+> - `03-autotune` · Runtime expert hotness profiling & VRAM placement tuning
+> - `04-kernels` · High-concurrency batching & `sm_120` Blackwell kernel improvements
+> - `05-proj-edit` · Zero-overhead runtime projection editing (`--proj-edit`)
+> - `1M Context + 4M KV` · Verified single-card `1,048,576` context & `4M` shared KV pool configuration
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
