@@ -6,6 +6,11 @@
 #include <algorithm>
 #include <cstdio>
 
+#ifdef SHARDSPRINT_EXT
+#ifdef SHARDSPRINT_REGISTER_AUTOTUNE
+SHARDSPRINT_REGISTER_AUTOTUNE();
+#endif
+#endif
 namespace basalt::program {
 
 namespace {
