@@ -15,6 +15,11 @@
 #include <limits>
 #include <utility>
 
+#ifdef SHARDSPRINT_EXT
+#ifdef SHARDSPRINT_REGISTER_KERNELS
+SHARDSPRINT_REGISTER_KERNELS();
+#endif
+#endif
 namespace basalt::program {
 
 namespace {

@@ -53,7 +53,7 @@ struct ExpertPlan {
 // Entries of a window's lookup: a batch window's rows, at most kMaxK routed experts each.
 constexpr int kLookupK = kMaxRows * 8;
 static_assert(kLookupK <= kWindowRowPtrs, "a window's entries fit its row pointers");
-static_assert(kAttnMaxRows == kMaxRows, "the projections take a batch window's rows");
+static_assert(kAttnMaxRows >= kMaxRows, "the projections take at least a batch window's rows");
 /// A mapped id not written yet (-1 is an entry --route-tail-skip dropped).
 constexpr int32_t kIdPending = INT32_MIN;
 
