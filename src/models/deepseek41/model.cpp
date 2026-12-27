@@ -1,3 +1,6 @@
+#ifdef SHARDSPRINT_EXT
+#include "hooks.hpp"
+#endif
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -183,6 +186,10 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         const EngramInfo& e = pack_.engram;
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
+#ifdef SHARDSPRINT_EXT
+        if (shardsprint::table.data()) return shardsprint::dispatch(*engram_, e, ple_ram, err);
+        if (!ple_ram && !shardsprint::allow_direct(e.path, err)) return false;
+#endif
         if (ple_ram) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))

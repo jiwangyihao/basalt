@@ -491,6 +491,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
 def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> None:
     """ValueError naming the first flag (a word starting with `--`) the engine rejects; value words are not names
     (unchecked when the binary is unreadable)."""
+    if known is not None and "--ple-file" in words:
+        known = known | {"--ple-file"}  # SHARDSPRINT_EXT engine argument
     for word in words:
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")

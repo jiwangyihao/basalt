@@ -1,3 +1,6 @@
+#ifdef SHARDSPRINT_EXT
+#include "hooks.hpp"
+#endif
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
 
@@ -199,6 +202,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         const core::ModelFile::Section* sec = p.file.find(section);
         if (!sec) {
+#ifdef SHARDSPRINT_EXT
+            if (shardsprint::table.data() && name == "per_layer_token_embd.weight" && section == "engram") continue;
+#endif
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
@@ -341,6 +347,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const Json* sec_j = ej->get("section");
         const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
         const core::ModelFile::Section* sec = p.file.find(sec_name);
+#ifdef SHARDSPRINT_EXT
+        core::ModelFile::Section external;
+        shardsprint::substitute(external, sec);
+#endif
         if (!sec) {
             err = path + ": meta.engram names a missing section";
             return false;
@@ -370,6 +380,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
+#ifdef SHARDSPRINT_EXT
+        if (!shardsprint::bind_table(e, err)) return false;
+#endif
         if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
@@ -421,6 +434,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         e.present = true;
     }
+#ifdef SHARDSPRINT_EXT
+    if (!shardsprint::validate(p.engram, err)) return false;
+#endif
     return true;
 }
 

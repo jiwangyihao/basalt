@@ -517,6 +517,9 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {
             sec = find(sn->s);
             if (sec == nullptr) {
+#ifdef SHARDSPRINT_EXT
+                if (name == "per_layer_token_embd.weight" && sn->s == "engram") continue;
+#endif
                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
                 return false;
             }

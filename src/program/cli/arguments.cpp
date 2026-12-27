@@ -1,3 +1,6 @@
+#ifdef SHARDSPRINT_EXT
+#include "hooks.hpp"
+#endif
 #include "arguments.hpp"
 #include "help.hpp"
 #include "tokens.hpp"
@@ -356,10 +359,16 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
 }  // namespace
 
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
+#ifdef SHARDSPRINT_EXT
+    shardsprint::begin_parse();
+#endif
     bool have_tokens = false;
     const char* arch = adapter != nullptr ? adapter->arch() : nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+#ifdef SHARDSPRINT_EXT
+        if (a == "--ple-file") { if (!shardsprint::consume(argc, argv, i)) return 2; continue; }
+#endif
         model::FlagArgs args(argc, argv, i);
         // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
         // tokens would look like a working run.  A flag another model takes is unknown to this one.
@@ -374,6 +383,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
     }
+#ifdef SHARDSPRINT_EXT
+    if (!shardsprint::configure(arch, o.ple_io_given, o.ple_io)) return 2;
+#endif
     if (!o.plan_reclaim.empty() && !o.gpu_plan) {
         basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
         return 2;
