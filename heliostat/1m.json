@@ -1,0 +1,8 @@
+{
+  "model": "DeepSeek-V4.1-Flash-1214-STQ-3Tier-ZeroSpill",
+  "engine_tree": "5f27b64cc05bcffb7b4428bacb2127e979cbfe53",
+  "target": "sm_120",
+  "flags": ["--max-running", "16", "--max-context", "1048576", "--kv-pool", "4M", "--vram-reserve-mib", "512", "--prompt-cache", "32", "--checkpoint-pool-mib", "2048", "--ple-row-cache", "131072"],
+  "external_files": ["--ple-file", "--proj-edit"],
+  "experts": [{"bits":2.75,"count":768},{"bits":2.25,"count":8274},{"bits":1.75,"count":6318}]
+}
