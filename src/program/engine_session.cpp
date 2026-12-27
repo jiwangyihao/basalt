@@ -22,6 +22,11 @@
 #include <fstream>
 #include <sstream>
 
+#ifdef SHARDSPRINT_EXT
+#ifdef SHARDSPRINT_REGISTER_TELEMETRY
+SHARDSPRINT_REGISTER_TELEMETRY();
+#endif
+#endif
 namespace basalt::program {
 
 namespace {
