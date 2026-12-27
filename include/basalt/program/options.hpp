@@ -71,6 +71,7 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    std::string proj_edit;             ///< --proj-edit FILE: runtime rank-r output-projection edit (.npz or .safetensors)
     int64_t engram_cache_rows = model::flag_default::ple_row_cache;
     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     int diag_rows = model::flag_default::diag_rows;

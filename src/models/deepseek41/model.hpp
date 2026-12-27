@@ -21,6 +21,7 @@
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/proj_edit.hpp"
 #include "models/deepseek41/places.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -204,6 +205,8 @@ public:
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
+    /// Applies the loaded runtime output-projection edit (if active and non-zero for `il`/`site`) in place on `y[T][n_embd]`.
+    void apply_proj_edit(int il, ProjEditSite site, float* y, int T, void* stream) const;
     /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
     uint64_t session_bytes() const;
     /// The device bytes of the rows a session keeps in its fixed region of card `card`'s KV pool beside its layers' state:
@@ -283,7 +286,9 @@ private:
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
+    bool load_proj_edit_device(const std::string& path, std::string& err);
     std::unique_ptr<ngram::PleReader> engram_;
+    ProjEditDevice proj_edit_;
 };
 
 /// Routes `T` normalized rows of layer `il`, dispatching BF16 (type 30) or F32 (type 0) gate weights identically.

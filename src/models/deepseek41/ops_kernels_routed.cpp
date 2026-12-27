@@ -669,6 +669,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     adapt(il, {{At::Gate, sh_g_}, {At::Up, sh_u_}}, x, T, 0, stream);
     kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out, T, stream);
     if (touched(il, At::Down)) {
         kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, T, nf, nf, stream);
         adapt(il, {{At::Down, out}}, sh_h_, T, 0, stream);

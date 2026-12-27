@@ -612,6 +612,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         }
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out + (size_t) t0 * n, nc, stream);
         if (ops_ && ops_->adapts_chunk(il, At::Down)) {   // the hidden rows in FP32, behind gate and up (gu_ holds a launch's expert rows)
             float* h = su + (size_t) kSharedRows * nf;
             kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], h, nc, nf, nf, stream);
