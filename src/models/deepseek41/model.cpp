@@ -40,6 +40,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -902,10 +903,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const char* v = std::getenv("BASALT_SHARED_POOL_MIB");
     if (!v && shared_profile) v = "6144";
     if (v && std::string(v) != "0") {
-        if (!shared_profile || std::string(v) != "6144")
+        if (!shared_profile)
             return {model::Status::Error,"SHARED_POOL requires Keeper, 1 card, 16 slots, context 1048576 and --kv-pool 4194304"};
+        uint64_t mib = 0;
+        const auto end = v + std::strlen(v);
+        const auto parsed = std::from_chars(v, end, mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !mib || mib > (UINT64_MAX >> 20))
+            return {model::Status::Error,"Shared pool budget must be a positive integer in MiB or 0 to disable"};
         auto& p = kv_pool_[0];
-        p.shared_budget = uint64_t(std::atoi(v)) << 20;
+        p.shared_budget = mib << 20;
         p.reservoir.shared = true;
         const uint64_t reserve = std::max<uint64_t>(3072, tiers_.vram_reserve_mib) << 20;
         const uint64_t extra = reserve - (uint64_t(tiers_.vram_reserve_mib)<<20);
