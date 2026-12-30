@@ -897,10 +897,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
-    if (const char* v = std::getenv("BASALT_SHARED_POOL_MIB")) {
-        const std::string arg(v);
-        if (cards()!=1 || req.kv_floor!=4194304 || context()!=1048576 || req.sessions!=16 ||
-            (arg!="4096" && arg!="5120" && arg!="6144" && arg!="8192") || !platform::keeper::logical(tier_spec(0).fd))
+    const bool shared_profile = cards() == 1 && req.kv_floor == 4194304 && context() == 1048576 &&
+                                req.sessions == 16 && platform::keeper::logical(tier_spec(0).fd);
+    const char* v = std::getenv("BASALT_SHARED_POOL_MIB");
+    if (!v && shared_profile) v = "6144";
+    if (v && std::string(v) != "0") {
+        if (!shared_profile || std::string(v) != "6144")
             return {model::Status::Error,"SHARED_POOL requires Keeper, 1 card, 16 slots, context 1048576 and --kv-pool 4194304"};
         auto& p = kv_pool_[0];
         p.shared_budget = uint64_t(std::atoi(v)) << 20;

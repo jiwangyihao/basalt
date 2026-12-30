@@ -891,7 +891,7 @@ void ExpertTier::open_wave_cache() {
         return value;
     };
     const int requested = small ? parse(small, 16384) :
-        (!env || std::strcmp(env, "auto") == 0 ? (s_.shared_pages ? 8192 : 2048) : 1024 * parse(env, 16));
+        (!env || std::strcmp(env, "auto") == 0 ? (s_.shared_pages ? 6144 : 2048) : 1024 * parse(env, 16));
     if (requested < 256) {
         basalt::log::info(s_.area.c_str(), "LFU disabled: off or invalid capacity");
         return;

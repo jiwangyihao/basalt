@@ -6,6 +6,21 @@
 > - `05-proj-edit` · Zero-overhead runtime projection editing (`--proj-edit`)
 > - `1M Context + 4M KV` · Verified single-card `1,048,576` context & `4M` shared KV pool configuration
 
+### Heliostat single-card build (Linux, CUDA 13, sm_120)
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=120-real -DSHARDSPRINT_EXT=ON -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=OFF
+cmake --build build --target basalt
+```
+
+The in-tree `ext/` hooks support external Engram tables. WavePlan schedules expert transfers; the Hot40 split keeps 276,927,630 rows resident and reads cold rows from disk. Split mode requires a compatible external lease provider. This repository does not distribute weights or a running Keeper.
+
+For a single Keeper-backed card with `--max-running 16 --max-context 1048576 --kv-pool 4194304`, the default shared KV/expert cache budget is 6144 MiB. Set `BASALT_SHARED_POOL_MIB=0` to disable sharing. A 4M aggregate KV cap is not 16 simultaneous full 1M contexts.
+
+In two paired 16-client runs on an RTX PRO 6000 Blackwell Server Edition, the 4M shared configuration versus 16M with a private expert cache improved throughput by 5.73% (geometric mean) and minimum free VRAM by about 10.87 GiB. Both settings changed together. This measures the tested configuration, not an isolated pool effect or a numerical equivalence test of this rebuild.
+
+Upstream Basalt remains MIT licensed. The extension files marked MPL-2.0 are covered by the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/).
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
