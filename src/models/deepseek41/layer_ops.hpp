@@ -96,6 +96,7 @@ public:
     virtual bool kv_pool_short() const { return false; }
     /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
     /// again as positions arrive).
+    virtual int64_t mapped_positions() const { return 0; }
     virtual void trim_positions() {}
     /// Gives the KV pool back the caches past `positions` (0: every row).
     virtual void trim_to(int64_t positions) { (void) positions; }

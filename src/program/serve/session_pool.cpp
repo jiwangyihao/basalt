@@ -190,7 +190,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     };
     bool stored = stream_first && disk_has(ids, imgs, cks, adapter);
     if (stream_first && !stored) stream();
-    const bool try_ram = keep && !stored && (!stream_first ||
+    const bool try_ram = !ssd_idle_only() && keep && !stored && (!stream_first ||
         basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
@@ -237,6 +237,11 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     if (!stream_first && !to_ram && keep && disk.enabled()) stored = disk_has(ids, imgs, cks, adapter);
     if (!to_ram && !stored && disk_wants) {
         if (!stream_first && can_stream) stream();
+        if (ssd_idle_only() && !can_stream && !disk.writing_here()) {
+            size_t total = est;
+            for (const auto& ck : cks) total += ck.bytes();
+            if (total <= disk_queue_cap() && !disk.takes(total, disk_queue_cap())) disk.flush();
+        }
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
         // the single way Basalt had before --conversation-cache-park-mode
         if (!written && (!can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
@@ -268,6 +273,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         return false;
     }
     session().kv_trim(0);
+    if (o.kv_floor > 0) { ++cap_park; cap_note(); }
     set_active(active);
     if (b >= 0) bs[(size_t) b].cached = false;
     else live_ok = false;
@@ -402,7 +408,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t prompt_tokens) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
     if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens);
-    if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
+    // Never reclaim an active decode to make room for an admission.
     if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b))
         r = pool_back(b, positions, b != 0, false, prompt_tokens);
     return r;
@@ -518,11 +524,12 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
 /// dropped (pool_park). pool_idle offers every model's, where idle_slots needs a session that reports kv_above_base.
 /// True when one left.
 bool SessionRuntime::expire_idle_conversations() {
-    if (o.conversation_idle_seconds <= 0) return false;
+    const bool immediate = ssd_idle_only();
+    if (!immediate && o.conversation_idle_seconds <= 0) return false;
     int left = 0;
     for (const auto& it : pool_idle(-1, true)) {
         const int b = it.second;
-        if (!idle_expired(b)) continue;
+        if (!immediate && !idle_expired(b)) continue;
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation had no turn for %.0f s",
                           b >= 0 ? ("slot " + std::to_string(b)).c_str() : "the solo session", idle_wall_s(b));
         bool failed = false;
@@ -548,6 +555,11 @@ bool SessionRuntime::batch_running() const {
     for (const BSlot& sl : bs)
         if (sl.active) return true;
     return false;
+}
+
+void SessionRuntime::cap_note() {
+    basalt::log::info("basalt serve", "KV_CAP bwait=%llu parked=%llu refused=%llu",
+                      cap_wait, cap_park, cap_refused);
 }
 
 /// --draft-log FILE, opened once.

@@ -7,6 +7,7 @@
 #include "expert_tier_internal.hpp"
 #include "keeper_waves.hpp"
 
+#include "basalt/core/pooled_kv.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -820,7 +821,19 @@ ExpertTier::WavePlan ExpertTier::plan_rows(int layer, const Lookup& lk, const in
         return lhs == rhs ? a < b : lhs > rhs;
     });
     if (!cache_tried_ && eligible) open_wave_cache();
+    if (wave_failed_) return p;
     if (cache_buf_) {
+        if (auto* pool=s_.shared_pages) {
+            std::lock_guard<std::mutex> lock(pool->mu);
+            if (lease_active_.exchange(true) || pool->reservoir.usage().quarantined) {wave_failed_=true; return p;}
+            if (eligible && (p.epoch%4==1)) {
+                std::unique_lock<std::mutex> growing(pool->admission,std::try_to_lock);
+                if (growing.owns_lock()) for (int i=0;i<int(loans_.size());++i) {
+                    if (loans_[i].state==Loan::Retiring) unmap_loan(i,false);
+                    if (loans_[i].state==Loan::Empty) {map_loan(i); break;}
+                }
+            }
+        }
         // Shadow the original split for telemetry only. Reserve every hit before admission.
         KeeperWaves shadow{pack.capacity, p.quota};
         int remaining = 0, hits = 0;
@@ -876,7 +889,7 @@ int ExpertTier::submit_rows(const WavePlan& p, Lookup& lk, const int* start) {
     if (p.epoch != next_epoch_ || p.epoch <= submitted_ || p.first != fetch_scratch_bank_ || p.count != lk.k) return -1;
     submitted_ = p.epoch;
     fetch_active_.store(false, std::memory_order_relaxed);
-    if (!p.sent) return 0;
+    if (!p.sent) { if (s_.shared_pages) lease_active_.store(false); return 0; }
     if (cache_buf_) return submit_cached(p, lk);
     next_wave_ = 0;
     fetch_scratch_used_ = true;
@@ -970,6 +983,7 @@ bool ExpertTier::wave_fence(cudaStream_t main, const WavePlan& p, int w, bool co
         fetch_scratch_released_[bank] = true;
         fetch_scratch_bank_ ^= 1;
         fetch_scratch_used_ = ++next_wave_ != p.waves;
+        if (!fetch_scratch_used_ && s_.shared_pages) lease_active_.store(false,std::memory_order_release);
     }
     return true;
 }

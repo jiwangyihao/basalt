@@ -6,6 +6,8 @@
 #pragma once
 
 #include "basalt/core/elastic_array.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include "basalt/core/kv_pool.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/kv_reservoir.hpp"
@@ -26,6 +28,39 @@ struct SharedKvPool {
     mutable std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
+    std::function<bool(uint64_t)> recall; // called under mu on the owning CUDA device
+    bool room(uint64_t need) {
+        if (!shared_budget || need <= reservoir.free_bytes()) return true;
+        return recall && recall(need);
+    }
+    std::mutex fence_mu;
+    std::vector<void*> readers;
+    std::vector<std::pair<void*,std::function<void()>>> deferred;
+    void track(void* stream, bool add) {
+        if (!stream) return;
+        std::lock_guard<std::mutex> lock(fence_mu);
+        if (add) readers.push_back(stream);
+        else readers.erase(std::remove(readers.begin(),readers.end(),stream),readers.end());
+    }
+    void reap() {
+        std::lock_guard<std::mutex> lock(fence_mu);
+        for (auto& x:deferred) x.second();
+    }
+    uint64_t shared_budget = 0;
+    uint64_t kv_limit = 0;
+    bool capped = false;
+    std::mutex admission;  // card zero serializes whole-session commitments across cards
+    bool seal_floor() {
+        const std::lock_guard<std::mutex> lk(mu);
+        const uint64_t floor = reservoir.floor_bytes();
+        if (!floor || pool.taken() > floor || floor > pool.budget() || !reservoir.seal()) return false;
+        if (shared_budget && (floor != shared_budget || pool.taken() > kv_limit)) return false;
+        pool.set_budget(shared_budget ? kv_limit : floor);
+        return capped = true;
+    }
+    void check_cap() const {  // caller holds mu
+        if (capped && (pool.taken() > pool.budget() || reservoir.owned_bytes() > (shared_budget ? shared_budget : pool.budget()))) std::abort();
+    }
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
     int64_t floor_asked = 0;
     KvFloorCard floor_card;

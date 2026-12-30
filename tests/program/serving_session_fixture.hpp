@@ -136,7 +136,8 @@ struct Session final : basalt::model::ModelSession {
     }
     bool copies_cells() const override { return copying; }
     bool shares_prompt_prefixes() const override { return sharing_prefixes; }
-    bool streams_cells() const override { return true; }
+    bool stream_capable = true;
+    bool streams_cells() const override { return stream_capable; }
     Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& kv,
                               basalt::core::ConversationKvRead& reader, int64_t positions) override {
         if (on_restore) on_restore();
@@ -177,7 +178,10 @@ struct Session final : basalt::model::ModelSession {
             return {Status::Error, "history differs from copied cells"};
         return {};
     }
-    Result kv_back(int64_t) override {
+    int64_t mapped = 0, peak = 0;
+    void kv_trim(int64_t p) override { mapped = std::min(mapped, p); }
+    Result kv_back(int64_t p) override {
+        if (!refuse_backs) peak = std::max(peak, mapped = std::max(mapped, p));
         if (refuse_backs > 0) { --refuse_backs; return {Status::Refused, "injected pool pressure"}; }
         return {};
     }

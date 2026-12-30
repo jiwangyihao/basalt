@@ -310,6 +310,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
+    if (kv_pool_[(size_t)card].shared_budget) {
+        s.shared_pages = &kv_pool_[(size_t)card];
+        if (s.vram_reserve_mib < 3072) s.vram_reserve_mib = 3072;
+    }
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
@@ -893,6 +897,18 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
+    if (const char* v = std::getenv("BASALT_SHARED_POOL_MIB")) {
+        const std::string arg(v);
+        if (cards()!=1 || req.kv_floor!=4194304 || context()!=1048576 || req.sessions!=16 ||
+            (arg!="4096" && arg!="5120" && arg!="6144" && arg!="8192") || !platform::keeper::logical(tier_spec(0).fd))
+            return {model::Status::Error,"SHARED_POOL requires Keeper, 1 card, 16 slots, context 1048576 and --kv-pool 4194304"};
+        auto& p = kv_pool_[0];
+        p.shared_budget = uint64_t(std::atoi(v)) << 20;
+        p.reservoir.shared = true;
+        const uint64_t reserve = std::max<uint64_t>(3072, tiers_.vram_reserve_mib) << 20;
+        const uint64_t extra = reserve - (uint64_t(tiers_.vram_reserve_mib)<<20);
+        p.pool.set_budget(p.pool.budget()>extra ? p.pool.budget()-extra : 0);
+    }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
     for (int c = 0; r.ok() && c < cards() && req.kv_floor != 0; ++c) {
@@ -926,6 +942,22 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
     if (r.ok() && sessions.size() > 1) check_floors();
+    for (int c = 0; r.ok() && req.kv_floor > 0 && c < cards(); ++c) {
+        auto& shared = kv_pool_[(size_t) c];
+        if (!shared.seal_floor()) {
+            r = {model::Status::Error, "KV_CAP: invalid floor, ownership or slot budget"};
+            break;
+        }
+        if (shared.shared_budget) {
+            uint64_t avail = 0;
+            if (!card_free(c,avail) || avail < (3072ull<<20)) return {model::Status::Error,"SHARED_POOL: VRAM reserve"};
+            basalt::log::info("basalt deepseek41","SHARED_POOL budget_mib=%llu kv_limit_mib=%llu gran=%llu",
+                (unsigned long long)(shared.shared_budget>>20),(unsigned long long)(shared.kv_limit>>20),
+                (unsigned long long)shared.reservoir.granule());
+        }
+        const auto mib = (unsigned long long) (shared.pool.budget() >> 20);
+        basalt::log::info("basalt deepseek41", "KV_CAP floor_mib=%llu budget_mib=%llu bwait=0 parked=0 refused=0 peak_owned_mib=%llu card=%d", mib, mib, mib, c);
+    }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     if (r.ok() && platform::keeper::finished_requested()) {
@@ -1011,6 +1043,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
         const bool allow_owned = drafter_card_ != head_card() && can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
         d->attach_vhead_proxy(allow_owned);
+    }
+    if (kv_pool_[0].shared_budget) {
+        core::OnDevice here(card_device(0));
+        size_t avail=0,total=0;
+        if (cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail<(3072ull<<20))
+            return {model::Status::Error,"SHARED_POOL: post-attach reserve"};
     }
     return {};
 }

@@ -2,7 +2,7 @@
 // between the free list and the users, growth above the floor creates pages that give releases again, the floor never
 // shrinks, a reservoir holding nothing is inactive, one opened before its floor counts the pages already out toward it;
 // and the --kv-pool value parse (kv_floor.hpp).
-#include "basalt/core/kv_floor.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 
 #include <cstdio>
@@ -48,6 +48,21 @@ int main() {
     using basalt::core::KvReservoir;
     constexpr uint64_t G = 2 << 20;
     std::string err;
+    {
+        Fake f;
+        basalt::core::SharedKvPool card;
+        card.pool.set_budget(8*G);
+        check(!card.seal_floor(), "no empty hard cap");
+        check(card.reservoir.hold(2*G, G, f.source(), err) && card.seal_floor(), "sealed floor");
+        std::lock_guard<std::mutex> lock(card.mu);
+        for (int i = 0; i < 1000; ++i) {
+            check(card.pool.take(2*G) && !card.pool.take(1), "byte cap");
+            auto a = card.reservoir.take(), b = card.reservoir.take();
+            check(a && b && !card.reservoir.take() && f.created == 2, "no physical growth");
+            card.reservoir.give(a); card.reservoir.give(b); card.pool.give(2*G);
+            card.check_cap();
+        }
+    }
     {   // not set: nothing held, nothing created
         Fake f;
         KvReservoir r;

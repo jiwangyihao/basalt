@@ -28,6 +28,7 @@ Session::~Session() {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();
     }
+    if (!split_) for (auto s:{stream_,mix_st_,row_st_,eng_st_}) m_.kv_pool(0).track(s,false);
     for (int c = 0; c < nc_; ++c) free_card(c);
     if (head_q8_) {
         core::OnDevice here(cs_[(size_t) head_].dev);
@@ -149,6 +150,7 @@ bool Session::init(std::string& err) {
     }
     h_dfeat_ = wr.h_dfeat;
     h_feat_ = wr.h_feat;
+    if (!split_) for (auto s:{stream_,mix_st_,row_st_,eng_st_}) m_.kv_pool(0).track(s,true);
     return true;
 }
 

@@ -43,6 +43,7 @@
 namespace basalt::core {
 
 /// What a model tells the tier about its routed experts and the flags that size it.
+struct SharedKvPool;
 struct ExpertTierSpec {
     /// One layer's experts: a blob is [gate | up | down] and the layers' blobs are laid out one expert after another from
     /// `offset` in the experts section.
@@ -84,6 +85,7 @@ struct ExpertTierSpec {
     /// leaves the homes or copies as without one, a larger one shrinks them by the rest. The prompt workspaces' room, the
     /// kernel modules' room and the VRAM reserve never count it, and the slots beside the base arena are sized from what
     /// the card has free with the floor held.
+    SharedKvPool* shared_pages = nullptr;
     uint64_t kv_floor_bytes = 0, kv_floor_one_conv = 0;
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
@@ -417,6 +419,7 @@ public:
     bool wave_fence(cudaStream_t main, const WavePlan& p, int w, bool consumed);
     void abort_waves(cudaStream_t main);
     void timing_mark(cudaStream_t stream, int kind, bool end, int layer = -1);
+    bool wave_feedback_enabled() const { return boost_cap_ && !timers_failed_; }
     void timing_join(uint64_t ns) { join_ns_ += ns; ++join_calls_; }
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);
@@ -880,6 +883,19 @@ private:
     struct CacheSlot { cudaEvent_t done = nullptr; bool recorded = false; };
     std::vector<CacheSlot> cache_slots_;
     int wave_slot_[kMaxK];
+    struct Loan {
+        enum State { Empty, Live, Retiring, Drained, Unmapping, Quarantine } state = Empty;
+        std::vector<unsigned long long> handles;
+        uint64_t since = 0;
+    };
+    std::vector<Loan> loans_;
+    std::atomic<bool> lease_active_{false};
+    uint64_t drain_max_us_ = 0;
+    bool map_loan(int i);
+    bool unmap_loan(int i, bool closing);
+    bool recall_pages(uint64_t need);
+    void shared_close();
+
     void open_wave_cache();
     int submit_cached(const WavePlan& p, Lookup& lk);
     bool wave_failed_ = false;

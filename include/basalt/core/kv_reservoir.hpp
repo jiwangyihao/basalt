@@ -16,6 +16,7 @@
 // fixed KV pool of the community's PR #2349 (anthonyyya).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -89,6 +90,30 @@ public:
     }
     /// Whether the reservoir is its callers' page source (opened, or a floor held): false leaves every page to its
     /// caller's own map and release.
+    // Seal only after all slots have been sized. No fallback allocation, even for direct page users.
+    bool shared = false;  // immutable after planning
+    struct Usage { uint64_t borrowed=0, returned=0, peak=0, peak_lfu=0, quarantined=0; };
+    Usage usage() const { std::lock_guard<std::mutex> lk(mu_); return stats_; }
+    bool borrow(size_t n, size_t guard, std::vector<unsigned long long>& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!shared || !sealed_ || !out.empty() || free_.size() < n + guard || stats_.quarantined) return false;
+        out.assign(free_.end()-n, free_.end()); free_.resize(free_.size()-n);
+        stats_.borrowed += n;
+        stats_.peak_lfu = std::max(stats_.peak_lfu, stats_.borrowed-stats_.returned);
+        stats_.peak = std::max(stats_.peak,owned_-free_.size());
+        return true;
+    }
+    void repay(std::vector<unsigned long long>& pages, bool safe) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!safe) stats_.quarantined += pages.size();
+        else { free_.insert(free_.end(),pages.begin(),pages.end()); stats_.returned += pages.size(); }
+        pages.clear();
+    }
+    void poison() { std::lock_guard<std::mutex> lk(mu_); ++stats_.quarantined; }
+    bool seal() {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return sealed_ = floor_ != 0 && owned_ == floor_;
+    }
     bool active() const { return open_.load(std::memory_order_acquire); }
     uint64_t granule() const { return gran_; }
 
@@ -100,7 +125,12 @@ public:
         if (!free_.empty()) {
             const unsigned long long h = free_.back();   // the latest given first: warm in the TLB
             free_.pop_back();
+            if (shared) stats_.peak = std::max(stats_.peak,owned_-free_.size());
             return h;
+        }
+        if (sealed_) {
+            if (out_of_memory) *out_of_memory = true;
+            return 0;
         }
         const unsigned long long h = src_.create(gran_, out_of_memory);
         if (h == 0) return 0;
@@ -142,6 +172,8 @@ private:
     mutable std::mutex mu_;   // a prompt read on a worker thread maps beside the serving thread
     std::vector<unsigned long long> free_;
     PageSource src_;
+    Usage stats_;
+    bool sealed_ = false;
     uint64_t gran_ = 0, owned_ = 0;
     std::atomic<uint64_t> floor_{0};
     std::atomic<bool> open_{false};

@@ -73,6 +73,8 @@ public:
     /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
     ~SessionRuntime() override { stop_split_pipeline(); }
 
+    unsigned long long cap_wait = 0, cap_park = 0, cap_refused = 0;
+    void cap_note();
     // session_engine.cpp
     int init_before_input() override;
     std::string identity_words() const;
@@ -82,9 +84,8 @@ public:
     bool prompt_window_ready();
     bool read_window_ready();
     bool next_batch_window() override;
-    bool swap_out(int b);
+    bool swap_out(int) { return false; }  // compatibility: never evict a live decode
     bool swap_in(int b);
-    basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
@@ -220,6 +221,8 @@ private:
 class SessionRequest final : public Request {
 public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
+    ~SessionRequest() override;
+    int cap_slot_ = -1;
 
     static constexpr bool kSpeculates = true;
     /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows

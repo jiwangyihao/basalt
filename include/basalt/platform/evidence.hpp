@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <set>
+#include <map>
 #include <string>
 #include <string_view>
 #include <time.h>
@@ -25,6 +26,8 @@ inline uint64_t now() {
 }
 struct Sink {
     std::mutex lock; std::set<string> seen; int fd = -1; string prefix;
+    struct Wait { uint64_t attempt; bool dispatched; };
+    std::map<string, Wait> waiting;
     Sink() {
         auto run = std::getenv("BASALT_EVIDENCE_RUN_ID"), gen = std::getenv("BASALT_KEEPER_GEN");
         if (!run || !gen || !safe(run) || !safe(gen)) return;
@@ -43,7 +46,25 @@ inline bool claim(const string& id){
 struct Request {
     string id; int slot=-1; int64_t reused=0, recomputed=0, restored=0; string source="none";
     uint64_t swaps_out=0,swaps_in=0,swap_tokens=0;
+    uint64_t attempt=0;
+    bool dispatched=false;
 };
+// The original claim stays consumed, including on cancellation. Only an explicit
+// BWAIT opens one continuation, consumed before any retry can enter the model.
+inline bool admit_command(Request& r) {
+    if (!r.attempt) return claim(r.id);
+    auto& s=sink(); std::lock_guard guard(s.lock);
+    auto it=s.waiting.find(r.id);
+    if (it==s.waiting.end() || it->second.attempt!=r.attempt) return false;
+    r.dispatched=it->second.dispatched;
+    s.waiting.erase(it);
+    return true;
+}
+inline void wait_again(const Request& r) {
+    if (r.id.empty()) return;
+    auto& s=sink(); std::lock_guard guard(s.lock);
+    s.waiting[r.id]={r.attempt+1,r.dispatched};
+}
 inline void emit(const Request& r,const char* event,uint64_t ts,const string& fields){
     if(r.id.empty()) return;
     auto& s=sink(); std::lock_guard guard(s.lock);

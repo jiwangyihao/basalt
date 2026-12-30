@@ -624,6 +624,7 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    if (o.kv_floor > 0 && !was_swapped) slot_session(b).kv_trim(sl.p);
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     if (sl.decode_only) {
         slot_session(b).set_adapter(0);

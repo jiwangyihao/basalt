@@ -23,6 +23,7 @@ Flow Request::parse() {
         return Flow::next;
     }
     endp = nullptr;
+    bool retry_seen = false;
     max_new = std::strtoll(runtime_.line.c_str() + (geni ? 5 : 4), &endp, 10);
     // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
     // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
@@ -85,6 +86,16 @@ Flow Request::parse() {
             if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
+            if (key == "evidence_retry" && evidence::enabled()) {
+                const auto end = tok.data() + tok.size();
+                const auto parsed = std::from_chars(tok.data()+eq+1, end, trace_request.attempt);
+                if (runtime_.admit_slot < 0 || retry_seen || parsed.ec != std::errc{} ||
+                    parsed.ptr != end || !trace_request.attempt) {
+                    std::puts("ERR invalid evidence_retry"); return Flow::next;
+                }
+                retry_seen = true;
+                continue;
+            }
             if (key == "evidence_id" && evidence::enabled()) {
                 if (!trace_request.id.empty() || !evidence::safe(tok.substr(eq+1))) {
                     std::puts("ERR invalid evidence_id"); return Flow::next;
@@ -259,7 +270,7 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
-    if (evidence::enabled() && !evidence::claim(trace_request.id)) {
+    if (evidence::enabled() && !evidence::admit_command(trace_request)) {
         std::puts("ERR missing or duplicate evidence_id, or unavailable evidence sink"); return Flow::next;
     }
 

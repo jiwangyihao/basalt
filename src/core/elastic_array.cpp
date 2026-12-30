@@ -235,6 +235,7 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
                 return false;
             }
             if (!vmm::map_only(base_ + start + done, chunk, p->handle)) {
+                if (res && res->shared) { res->poison(); p->stranded=p; }
                 p.reset();
                 undo();
                 unusable_ = true;   // a failed map may leave the range in an unknown state
@@ -274,16 +275,18 @@ uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
     return freed;
 }
 
-void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
+void ElasticArray::trim(uint64_t bytes, KvReservoir* owner) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);
-    if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
+    // Shared mode: KernelOps has polled the reader fences; rollback touches only unpublished growth.
+    if ((!owner || !owner->shared) && cudaDeviceSynchronize() != cudaSuccess) {
         unusable_ = true;
         return;
     }
     while (!extents_.empty() && extents_.back().off >= bytes) {
         Extent& e = extents_.back();
         if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // its record stays: the range is not reused
+            if (owner && owner->shared) owner->poison();
             unusable_ = true;
             break;
         }

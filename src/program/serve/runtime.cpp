@@ -123,6 +123,7 @@ size_t Runtime::park_prefault_segments(int64_t positions) {
 }
 
 void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) {
+    if (ssd_idle_only()) return;
     if (o.conversation_cache_prefault_mib > 0) {
         if (!conversations || o.prompt_cache <= 0 || park_prefault_disabled_.load() ||
             positions < o.conversation_cache_min_tokens || positions <= 0) return;

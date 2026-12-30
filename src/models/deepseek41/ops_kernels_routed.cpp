@@ -289,11 +289,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
         if (plan.waves) {
             for (int w = 0; w < plan.waves; ++w) {
-                tier_->timing_mark(st, 0, false);
+                if (trace) tier_->timing_mark(st, 0, false);
                 diag.mark(2*w, st);
                 if (!tier_->wave_fence(st, plan, w, false)) { err = "Keeper wave wait failed"; return cancel(); }
                 diag.mark(2*w+1, st);
-                tier_->timing_mark(st, 0, true);
+                if (trace) tier_->timing_mark(st, 0, true);
                 // put_words and every consumer use st, so the descriptor can be reused in stream order.
                 if (!dispatch_v8_exl3(true, ex_plan2_, w + 1)) return cancel();
                 if (!tier_->wave_fence(st, plan, w, true)) { err = "Keeper wave release failed"; return cancel(); }
@@ -349,9 +349,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
-        if (plan.epoch) tier_->timing_mark(st, 1, false, T > 8 && cpu && plan.sent ? tl : -1);
+        const bool feedback = T > 8 && cpu && plan.sent && tier_->wave_feedback_enabled();
+        const bool sample = plan.epoch && (trace || feedback);
+        if (sample) tier_->timing_mark(st, 1, false, feedback ? tl : -1);
         kernels::wait_word(d_join_, jw.value, stream);
-        if (plan.epoch) tier_->timing_mark(st, 1, true);
+        if (sample) tier_->timing_mark(st, 1, true);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
@@ -364,7 +366,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ok = fn(ctx);
     }
     long long join_us = 0;
-    if (cpu) {
+    if (cpu && !trace) join.now();
+    else if (cpu) {
         const auto jt = std::chrono::steady_clock::now();
         join.now();
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-jt).count();

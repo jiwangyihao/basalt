@@ -251,7 +251,8 @@ bool SessionRequest::release_room() {
     if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
     // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
     // take the room they leave
-    rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+    rt_.session().kv_trim(runtime_.o.kv_floor > 0 ? runtime_.admit_backed :
+                          std::min<int64_t>(n + max_window(), runtime_.o.max_context));
     rt_.session().kv_room_take();
     return true;
 }
@@ -387,6 +388,20 @@ void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                            ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
+}
+
+// BADM transfers the mapped reservation to the slot. Other exits (including
+// BWAIT after a failed read, cancellation and unwinding) retain only valid cache.
+SessionRequest::~SessionRequest() {
+    if (cap_slot_ < 0) return;
+    int64_t keep = 0;
+    if ((size_t) cap_slot_ < rt_.bs.size()) {
+        const auto& sl = rt_.bs[(size_t) cap_slot_];
+        if (sl.active) return;
+        if (sl.cached) keep = (int64_t) sl.ids.size();
+    }
+    if (cap_slot_ == 0 && rt_.live_ok) keep = std::max<int64_t>(keep, rt_.live.size());
+    rt_.slot_session(cap_slot_).kv_trim(keep);
 }
 
 Flow SessionRuntime::run_request() {

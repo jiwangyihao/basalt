@@ -164,6 +164,8 @@ void Runtime::stats_tick(bool force) {
 
 Flow Runtime::dispatch() {
     drain_partial_releases();
+    // Between dispatches, outside nested windows and after any request view has been restored.
+    if (!asleep && ssd_idle_only()) expire_idle_conversations();
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;

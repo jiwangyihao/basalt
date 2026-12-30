@@ -272,7 +272,39 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
-    if (ensure_positions(positions, e)) return {};
+    if (m_.kv_pool(0).capped) {
+        // Commit actual page mappings rather than shadow credits. Serialize preflight and
+        // rollback across cards, taking the per-card map mutex only inside individual ops.
+        std::lock_guard<std::mutex> admission(m_.kv_pool(0).admission);
+        if (m_.kv_pool(0).shared_budget) m_.kv_pool(0).reap();
+        struct Rollback {
+            LayerOps* ops[2]{};
+            int64_t before[2]{};
+            bool committed = false;
+            ~Rollback() {
+                if (!committed) for (int i = 0; i < 2; ++i) if (ops[i]) ops[i]->trim_to(before[i]);
+            }
+        } tx;
+        for (int c = 0; c < nc_; ++c) {
+            auto& op = *op_[(size_t) c];
+            if (positions <= op.mapped_positions()) continue;
+            auto& shared = m_.kv_pool(c);
+            const auto target = m_.kv_floor_shape(c).plan.conv(positions);
+            const auto held = op.kv_pool_held();
+            const auto need = std::max<uint64_t>(target > held ? target - held : 0, op.kv_growth(positions));
+            std::lock_guard<std::mutex> lock(shared.mu);
+            shared.check_cap();
+            if (need > shared.pool.free()) return {model::Status::Refused, "KV_CAP: insufficient pages"};
+            if (shared.shared_budget) {
+                core::OnDevice here(m_.card_device(c));
+                if (shared.reservoir.usage().quarantined) return {model::Status::Error,"SHARED_POOL: quarantined"};
+                if (!shared.room(need)) return {model::Status::Refused,"SHARED_POOL: LFU drain pending"};
+            }
+            tx.ops[c] = &op;
+            tx.before[c] = op.mapped_positions();
+        }
+        if (ensure_positions(positions, e)) { tx.committed = true; return {}; }
+    } else if (ensure_positions(positions, e)) return {};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
     return {model::Status::Error, e};

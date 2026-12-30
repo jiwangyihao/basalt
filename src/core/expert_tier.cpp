@@ -14,6 +14,8 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include <chrono>
 #include "basalt/core/vmm.hpp"
 #include <cstdio>
 #include <optional>
@@ -65,6 +67,7 @@ ExpertTier::~ExpertTier() {
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if ((wave_failed_ || fetch_scratch_used_) && cudaDeviceSynchronize() != cudaSuccess) return;
     finish_timers();
+    if (s_.shared_pages) shared_close();
     if (cache_buf_) {
         for (auto& slot : cache_slots_) if (slot.recorded && cudaEventSynchronize(slot.done) != cudaSuccess) {
             if (cudaDeviceSynchronize() != cudaSuccess) return;
@@ -72,9 +75,9 @@ ExpertTier::~ExpertTier() {
         }
         for (auto& slot : cache_slots_) if (slot.done) cudaEventDestroy(slot.done);
         const auto rc = cudaFree(cache_buf_);
-        basalt::log::info(s_.area.c_str(), "LFU bytes seen=%llu hit=%llu bus_hit=%llu cpu_hit=%llu free_rc=%d",
+        basalt::log::info(s_.area.c_str(), "LFU bytes seen=%llu hit=%llu bus_hit=%llu cpu_hit=%llu WP71 extra_sent=%llu free_rc=%d feedback_failed=%d",
             (unsigned long long)cache_seen_bytes_, (unsigned long long)cache_hit_bytes_,
-            (unsigned long long)bus_hit_bytes_, (unsigned long long)cpu_hit_bytes_, int(rc));
+            (unsigned long long)bus_hit_bytes_, (unsigned long long)cpu_hit_bytes_, (unsigned long long)boost_sent_, int(rc), int(timers_failed_));
     }
     for (auto e : ready_) if (e) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -723,7 +726,8 @@ void ExpertTier::timing_mark(cudaStream_t stream, int kind, bool end, int layer)
     if (timers_failed_) return;
     if (!timers_open_) {
         timers_open_ = true;
-        for (auto& ring : timers_) for (auto& t : ring) {
+        const int first = std::getenv("BASALT_WAVE_TRACE") ? 0 : 1;
+        for (int k = first; k < 2; ++k) for (auto& t : timers_[k]) {
             if (cudaEventCreate(&t.begin) != cudaSuccess || cudaEventCreate(&t.end) != cudaSuccess) {
                 timers_failed_ = true;
                 return;
@@ -757,7 +761,7 @@ void ExpertTier::timing_mark(cudaStream_t stream, int kind, bool end, int layer)
 }
 
 void ExpertTier::finish_timers() {
-    if (!timers_open_ && !join_calls_) return;
+    if (!timers_open_ && !join_calls_ && !cache_tried_) return;
     basalt::log::info(s_.area.c_str(), "WP71 cap_pct=%d eligible=%llu extra_sent=%llu", boost_cap_,
         (unsigned long long)boost_windows_, (unsigned long long)boost_sent_);
     for (int k = 0; k < 2; ++k) for (auto& t : timers_[k]) {
@@ -770,6 +774,7 @@ void ExpertTier::finish_timers() {
         if (t.begin) cudaEventDestroy(t.begin);
         if (t.end) cudaEventDestroy(t.end);
     }
+    if (!std::getenv("BASALT_WAVE_TRACE")) return;
     basalt::log::info(s_.area.c_str(),
         "LFU timing cpu_join_ms=%.3f dma_wait_ms=%.3f wait_word_ms=%.3f joins=%llu dma_samples=%llu/%llu word_samples=%llu/%llu failed=%d",
         double(join_ns_) / 1e6, wait_ms_[0], wait_ms_[1], (unsigned long long)join_calls_,
@@ -777,13 +782,94 @@ void ExpertTier::finish_timers() {
         (unsigned long long)sampled_[1], (unsigned long long)attempted_[1], int(timers_failed_));
 }
 
+static uint64_t pool_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool ExpertTier::map_loan(int i) {
+    auto& r=s_.shared_pages->reservoir; auto& l=loans_[i];
+    const size_t g=r.granule();
+    if (!r.borrow(cache_stride_/g, (64ull<<20)/g, l.handles)) return false;
+    auto* base=cache_buf_+size_t(i)*cache_stride_;
+    size_t off=0;
+    for (auto h:l.handles) {
+        if (!vmm::map_only(base+off,g,h)) break;
+        off+=g;
+    }
+    if (off!=cache_stride_ || !vmm::set_access(base,cache_stride_,false)) {
+        // Do not recycle any handle in a partially mapped slab.
+        l.state=Loan::Quarantine; r.repay(l.handles,false); return false;
+    }
+    l.state=Loan::Live; cache_policy_.activate(i); return true;
+}
+
+bool ExpertTier::unmap_loan(int i, bool closing) {
+    auto& r=s_.shared_pages->reservoir; auto& l=loans_[i]; auto& slot=cache_slots_[i];
+    if (l.state==Loan::Live) {
+        cache_policy_.retire(i); l.state=Loan::Retiring; l.since=pool_us();
+    }
+    if (l.state!=Loan::Retiring) return l.state==Loan::Empty;
+    if (slot.recorded) {
+        const auto rc=closing ? cudaEventSynchronize(slot.done) : cudaEventQuery(slot.done);
+        if (!closing && rc==cudaErrorNotReady) return false;
+        if (rc!=cudaSuccess) { l.state=Loan::Quarantine; r.repay(l.handles,false); return false; }
+    }
+    l.state=Loan::Drained; drain_max_us_=std::max(drain_max_us_,pool_us()-l.since);
+    auto* base=cache_buf_+size_t(i)*cache_stride_; l.state=Loan::Unmapping;
+    for (size_t j=0;j<l.handles.size();++j) if (!vmm::unmap_only(base+j*r.granule(),r.granule())) {
+        l.state=Loan::Quarantine; r.repay(l.handles,false); return false;
+    }
+    slot.recorded=false; r.repay(l.handles,true); l.state=Loan::Empty; return true;
+}
+
+bool ExpertTier::recall_pages(uint64_t need) {
+    auto& r = s_.shared_pages->reservoir;
+    if (lease_active_.load(std::memory_order_acquire) || r.usage().quarantined) return false;
+    // Preserve a 128 MiB working set where the sealed KV guarantee permits it.
+    const size_t slack = r.owned_bytes() > s_.shared_pages->kv_limit ?
+        r.owned_bytes() - s_.shared_pages->kv_limit : 0;
+    const size_t floor = std::min<size_t>((128ull*1024*1024 + cache_stride_ - 1) / cache_stride_, slack / cache_stride_);
+    size_t live = 0;
+    for (int i = 0; i < int(loans_.size()); ++i) {
+        if (loans_[i].state == Loan::Retiring) unmap_loan(i, false);
+        if (loans_[i].state == Loan::Live) ++live;
+    }
+    while (r.free_bytes() < need && live > floor) {
+        int best = -1;
+        for (int i = 0; i < int(loans_.size()); ++i) {
+            if (loans_[i].state != Loan::Live) continue;
+            if (best < 0 || cache_policy_.heat(i) < cache_policy_.heat(best)) best = i;
+        }
+        if (best < 0 || r.usage().quarantined) return false;
+        --live;
+        // An outstanding reader must not block every other cold slab.
+        if (!unmap_loan(best, false) && loans_[best].state != Loan::Retiring) return false;
+    }
+    return !r.usage().quarantined && r.free_bytes() >= need;
+}
+
+void ExpertTier::shared_close() {
+    auto& p=*s_.shared_pages; std::lock_guard<std::mutex> lock(p.mu); p.recall={};
+    bool ok=true;
+    for (int i=0;i<int(loans_.size());++i) {
+        if (!unmap_loan(i,true)) ok=false;
+        if (cache_slots_[i].done && cudaEventDestroy(cache_slots_[i].done)!=cudaSuccess) ok=false;
+    }
+    if (ok && cache_buf_) ok=vmm::release_range(cache_buf_,cache_stride_*loans_.size());
+    cache_buf_=nullptr; const auto a=p.reservoir.usage();
+    basalt::log::info(s_.area.c_str(),"SHARED_POOL peak_mib=%llu peak_lfu_mib=%llu borrowed_pages=%llu returned_pages=%llu drain_max_us=%llu quarantine=%llu free_rc=%d",
+        (unsigned long long)(a.peak*p.reservoir.granule()>>20),(unsigned long long)(a.peak_lfu*p.reservoir.granule()>>20),
+        (unsigned long long)a.borrowed,(unsigned long long)a.returned,(unsigned long long)drain_max_us_,
+        (unsigned long long)a.quarantined,int(!ok || a.borrowed!=a.returned || a.quarantined));
+}
+
+
 void ExpertTier::open_wave_cache() {
-    timing_mark(nullptr, -1, false);
     cache_tried_ = true;
     const char* env = std::getenv("BASALT_WAVE_CACHE_GIB");
     if (n_layers_ != 40 || n_expert_ != 384) return;
     const char* rebalance = std::getenv("BASALT_REBALANCE");
-    if (rebalance && std::strcmp(rebalance, "1") == 0) {
+    if (!rebalance || std::strcmp(rebalance, "1") == 0) {
         const char* cap = std::getenv("BASALT_BUS_SHARE_CAP");
         boost_cap_ = 60;
         if (cap) {
@@ -793,52 +879,72 @@ void ExpertTier::open_wave_cache() {
         }
     }
     basalt::log::info(s_.area.c_str(), "WP71 rebalance cap_pct=%d", boost_cap_);
-    const bool automatic = !env || std::strcmp(env, "auto") == 0;
-    if (!automatic && (!*env || *env < '1' || *env > '5' || env[1])) {
-        basalt::log::info(s_.area.c_str(), "LFU disabled: off or invalid setting");
+    constexpr size_t mib = 1ull << 20;
+    const char* small = std::getenv("BASALT_WAVE_CACHE_MIB");
+    const auto parse = [](const char* text, int limit) {
+        int value = 0;
+        for (; *text; ++text) {
+            if (*text < '0' || *text > '9') return 0;
+            value = value * 10 + (*text - '0');
+            if (value > limit) return 0;
+        }
+        return value;
+    };
+    const int requested = small ? parse(small, 16384) :
+        (!env || std::strcmp(env, "auto") == 0 ? (s_.shared_pages ? 8192 : 2048) : 1024 * parse(env, 16));
+    if (requested < 256) {
+        basalt::log::info(s_.area.c_str(), "LFU disabled: off or invalid capacity");
         return;
     }
-    constexpr size_t gib = size_t(1) << 30;
-    // Auto also budgets for the measured 6172.5 -> 4424 MiB workspace swing.
-    const size_t floor = std::max<size_t>(free_floor_, 3 * gib) + (automatic ? (1792ull << 20) : 0);
+    // Reserve an additional workspace margin beyond the model and 3 GiB floor.
+    const size_t floor = std::max<size_t>(free_floor_, 3072 * mib) + 512 * mib;
     size_t avail = 0, total = 0;
-    if (cudaMemGetInfo(&avail, &total) != cudaSuccess) {
-        basalt::log::info(s_.area.c_str(), "LFU disabled: memory query failed");
-        return;
-    }
-    const size_t fit = avail > floor ? (avail - floor) / gib : 0;
-    const size_t tier = automatic ? std::min<size_t>(5, fit) : size_t(*env - '0');
-    const size_t budget = tier * gib;
-    if (!tier || fit < tier) {
-        basalt::log::info(s_.area.c_str(), "LFU disabled: headroom %zu need %zu", avail, floor + (tier ? budget : gib));
-        return;
-    }
     for (int l = 0; l < n_layers_; ++l) for (int e = 0; e < n_expert_; ++e)
         if (ram_idx_[l*n_expert_+e] >= 0)
             cache_stride_ = std::max(cache_stride_, size_t(blob_bytes_at(l,e)));
-    if (!cache_stride_ || cache_stride_ > budget) return;
+    if (!cache_stride_ || cache_stride_ > 16384 * mib) return;
     cache_stride_ = (cache_stride_ + 255u) & ~size_t(255u);
-    const int n = int(std::min<size_t>(budget / cache_stride_, mounted_.size()));
-    cache_slots_.resize(n);
-    cache_policy_.reset(int(mounted_.size()), n);
-    if (cudaMalloc(&cache_buf_, n * cache_stride_) != cudaSuccess) {
-        cache_buf_ = nullptr;
-        basalt::log::info(s_.area.c_str(), "LFU disabled: allocation failed");
-        (void)cudaGetLastError();
+    if (auto* pool=s_.shared_pages) {
+        std::lock_guard<std::mutex> lock(pool->mu);
+        const size_t g=pool->reservoir.granule();
+        if (!g || !pool->capped || cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail<3072*mib) return;
+        cache_stride_=(cache_stride_+g-1)/g*g;
+        const auto n=std::min<size_t>(pool->shared_budget,requested*mib)/cache_stride_;
+        if (!n) return;
+        cache_policy_.reset(int(mounted_.size()),int(n),true);
+        loans_.resize(n); cache_slots_.resize(n);
+        cache_buf_=vmm::reserve(n*cache_stride_,g);
+        if (!cache_buf_) { wave_failed_=true; return; }
+        for (auto& slot:cache_slots_) if (cudaEventCreateWithFlags(&slot.done,cudaEventDisableTiming)!=cudaSuccess) { wave_failed_=true; return; }
+        pool->recall=[this](uint64_t need){return recall_pages(need);};
+        basalt::log::info(s_.area.c_str(),"LFU shared max_slots=%zu stride=%zu pre_split=1 cap_pct=%d",n,cache_stride_,boost_cap_);
         return;
     }
-    bool ok = true;
-    for (auto& slot : cache_slots_) if (cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming) != cudaSuccess) {
-        ok = false; break;
-    }
-    if (!ok || cudaMemGetInfo(&avail, &total) != cudaSuccess || avail < floor) {
+    for (int target = requested; target >= 256; target -= 256) {
+        const size_t budget = size_t(target) * mib;
+        if (cudaMemGetInfo(&avail, &total) != cudaSuccess) break;
+        if (avail < floor + budget) continue;
+        const int n = int(std::min<size_t>(budget / cache_stride_, mounted_.size()));
+        if (!n) break;
+        cache_slots_.assign(n, CacheSlot{});
+        cache_policy_.reset(int(mounted_.size()), n);
+        if (cudaMalloc(&cache_buf_, n * cache_stride_) != cudaSuccess) {
+            cache_buf_ = nullptr; (void)cudaGetLastError(); continue;
+        }
+        bool ok = true;
+        for (auto& slot : cache_slots_) if (cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming) != cudaSuccess) {
+            ok = false; break;
+        }
+        if (ok && cudaMemGetInfo(&avail, &total) == cudaSuccess && avail >= floor) {
+            basalt::log::info(s_.area.c_str(), "LFU private slots=%d target_mib=%d pre_split=1 cap_pct=%d requested_mib=%d stride=%zu available=%zu",
+                              n, target, boost_cap_, requested, cache_stride_, avail);
+            return;
+        }
         for (auto& slot : cache_slots_) if (slot.done) cudaEventDestroy(slot.done);
-        cudaFree(cache_buf_); cache_buf_ = nullptr;
-        basalt::log::info(s_.area.c_str(), "LFU disabled: event or postcheck failed");
-        (void)cudaGetLastError();
-        return;
+        if (cudaFree(cache_buf_) != cudaSuccess) { wave_failed_ = true; cache_slots_.clear(); return; }
+        cache_buf_ = nullptr; (void)cudaGetLastError();
     }
-    basalt::log::info(s_.area.c_str(), "LFU private slots=%d stride=%zu available=%zu tier_gib=%zu pre_split=1 floor=%zu auto=%d", n, cache_stride_, avail, tier, floor, int(automatic));
+    basalt::log::info(s_.area.c_str(), "LFU disabled: requested_mib=%d available=%zu floor=%zu", requested, avail, floor);
 }
 
 bool ExpertTier::mount_experts(std::string& err) {

@@ -16,7 +16,11 @@ namespace basalt::program::serve {
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    const bool capped = runtime_.o.kv_floor > 0;
+    const int64_t output = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    const int64_t want = capped
+        ? std::min<int64_t>(runtime_.o.max_context, n + std::max<int64_t>(output, 0) + max_verify_window())
+        : std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     int64_t prompt_tokens = 0;
     if (!rt_.pool_idle(b, b != 0).empty()) {
@@ -36,6 +40,7 @@ Flow SessionRequest::admit_room() {
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
+        if (capped) cap_slot_ = b;
         return Flow::proceed;
     }
     if (r.status != basalt::model::Status::Refused) {
@@ -46,11 +51,14 @@ Flow SessionRequest::admit_room() {
     // never hold this prompt
     if (batch && rt_.batch_running()) {
         basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
+        if (capped) { ++rt_.cap_wait; rt_.cap_note(); }
+        evidence::wait_again(trace_request);
         std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
         // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
         // the context (a 400), with the pool's reason
+        if (capped) { ++rt_.cap_refused; rt_.cap_note(); }
         basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
     }
     return Flow::next;
@@ -610,6 +618,8 @@ Flow SessionRequest::read_to(int64_t to) {
             if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
                 basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
                                   (long long) at, r.message.c_str());
+                if (runtime_.o.kv_floor > 0) { ++rt_.cap_wait; rt_.cap_note(); }
+                evidence::wait_again(trace_request);
                 std::printf("BWAIT %d\n", runtime_.admit_slot);
                 runtime_.admit_slot = -1;
                 return Flow::next;

@@ -45,7 +45,9 @@ bool SharedKvPool::hold_floor(uint64_t bytes, std::string& err) {
 bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shape, uint64_t budget, std::string& err, bool defer) {
     const KvFloorPlan& plan = shape.plan;
     const std::string& label = shape.label;
-    const uint64_t floor_bytes = plan.bytes(floor);
+    shared.kv_limit = plan.bytes(floor);
+    const uint64_t floor_bytes = shared.shared_budget ? shared.shared_budget : shared.kv_limit;
+    if (shared.shared_budget && shared.kv_limit + (128ull<<20) > floor_bytes) { err = "SHARED_POOL: KV guarantee does not fit"; return false; }
     if (floor == 0 || floor_bytes == 0) return true;
     size_t free_b = 0, total_b = 0;
     gpu_mem_info(&free_b, &total_b);
@@ -142,12 +144,13 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     for (size_t i = 0; i < arrays_.size(); ++i)
         if (!arrays_[i]->host_vmm())
             grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
-    if (!shared.pool.take(grow)) {
+    if (grow > shared.pool.free() || !shared.room(grow) || !shared.pool.take(grow)) {
         refused = true;
         err = "the KV pool has no room for " + std::to_string((long long) positions) + " positions (" +
               std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(grow >> 20) + " MiB needed)";
         return false;
     }
+    shared.check_cap();
     uint64_t got = 0;
     bool ok = true;
     size_t done = 0;   // the caches this call grew whole
@@ -169,6 +172,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         }
         shared.pool.give(undone);
         if (backed_ == 0) shared.pool.give(extra);
+        shared.check_cap();
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
@@ -188,6 +192,7 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
         if (!arrays_[i]->host_vmm()) freed += before - arrays_[i]->backed();
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
+    shared.check_cap();
     backed_ = positions;
 }
 

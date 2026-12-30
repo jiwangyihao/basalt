@@ -269,6 +269,7 @@ private:
     model::LoadRequest tiers_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
+    mutable std::array<core::SharedKvPool, 2> kv_pool_;   // outlive the tier borrowing its handles
     mutable std::array<SharedTier, 2> shared_tier_;
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
@@ -279,7 +280,7 @@ private:
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable model::BatchShared batch_;
-    mutable std::array<core::SharedKvPool, 2> kv_pool_;
+
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;

@@ -65,7 +65,7 @@ void Request::respell_prompt() {
     HeldMeet left;            // the longest spelling the cells alone left
     std::string left_from;
     // Deferred batch-slot admission has not fixed a cell limit yet; admit_room() backs the grown length after respell.
-    const int64_t backed = room_admitted_ ? runtime_.admit_backed : ctx;
+    const int64_t backed = room_admitted_ ? (runtime_.o.kv_floor > 0 ? n : runtime_.admit_backed) : ctx;
     const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         int64_t shared;
@@ -165,7 +165,10 @@ Flow Request::restore() {
     // for the request (the solo one is put back after it)
     slot_b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     trace_request.slot = std::max(0,slot_b);
-    evidence::dispatch(trace_request,n,runtime_.o.max_context);
+    if (!trace_request.dispatched) {
+        evidence::dispatch(trace_request,n,runtime_.o.max_context);
+        trace_request.dispatched = true;
+    }
     bool restored_disk = false;
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state

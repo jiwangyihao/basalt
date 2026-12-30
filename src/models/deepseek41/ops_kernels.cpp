@@ -9,6 +9,11 @@ namespace basalt::models::deepseek41 {
 KernelOps::~KernelOps() {
     close_batch();
     core::OnDevice here(dev_);
+    auto& pool=m_.kv_pool(card_);
+    { std::lock_guard<std::mutex> guard(pool.fence_mu);
+      auto& q=pool.deferred; q.erase(std::remove_if(q.begin(),q.end(),[this](auto& x){return x.first==this;}),q.end()); }
+    for (auto s:br_) pool.track(s,false);
+    for (auto e:trim_fences_) cudaEventDestroy(e);
     for (cudaEvent_t e : br_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
@@ -26,6 +31,9 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
             err = "deepseek41: cannot create the attention's streams";
             return false;
         }
+    for (auto s:br_) m_.kv_pool(card_).track(s,true);
+    { auto& pool=m_.kv_pool(card_); std::lock_guard<std::mutex> guard(pool.fence_mu);
+      pool.deferred.emplace_back(this,[this]{reap_trim();}); }
     for (cudaEvent_t& e : br_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "deepseek41: cannot create the attention's events";
@@ -412,6 +420,12 @@ bool KernelOps::attention_window(int il, int T, const float* x, float* out, void
 // prompt read does, and stage_token takes back what is left.
 bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
     pool_short_ = false;
+    if (m_.kv_pool(card_).shared_budget) {
+        auto& pool=m_.kv_pool(card_);
+        std::lock_guard<std::mutex> lock(pool.fence_mu);
+        if (pool.reservoir.usage().quarantined) {err="SHARED_POOL: quarantined";return false;}
+        pending_keep_=-1;
+    }
     if (positions <= backed_positions_) return true;
     if (positions > ctx_) {
         err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
@@ -453,6 +467,11 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             pool_short_ = false;
             backed_positions_ = positions;
             return true;
+        }
+        if (pool.capped) {
+            // The sealed reservoir cannot borrow from experts. Roll back earlier layers too.
+            err = e;
+            return false;
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();
@@ -529,8 +548,42 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     return s;
 }
 
+void KernelOps::reap_trim() {
+    if (pending_keep_<0) return;
+    core::OnDevice here(dev_);
+    for (auto e:trim_fences_) {
+        auto rc=cudaEventQuery(e);
+        if (rc==cudaErrorNotReady) return;
+        if (rc!=cudaSuccess) {m_.kv_pool(card_).reservoir.poison();return;}
+    }
+    trim_ready(pending_keep_); pending_keep_=-1;
+    for (auto e:trim_fences_) cudaEventDestroy(e);
+    trim_fences_.clear();
+}
+
 void KernelOps::trim_to(int64_t keep) {
-    if (keep >= backed_positions_) return;
+    auto& pool=m_.kv_pool(card_);
+    if (!pool.shared_budget) {trim_ready(keep);return;}
+    core::OnDevice here(dev_);
+    std::lock_guard<std::mutex> guard(pool.fence_mu);
+    pending_keep_=-1;
+    for (auto e:trim_fences_) cudaEventDestroy(e);
+    trim_fences_.clear();
+    for (void* s:pool.readers) {
+        cudaEvent_t ev=nullptr;
+        if (cudaEventCreateWithFlags(&ev,cudaEventDisableTiming)!=cudaSuccess ||
+            cudaEventRecord(ev,static_cast<cudaStream_t>(s))!=cudaSuccess) {
+            if (ev) cudaEventDestroy(ev);
+            pool.reservoir.poison();return;
+        }
+        trim_fences_.push_back(ev);
+    }
+    pending_keep_=std::max<int64_t>(keep,0); reap_trim();
+}
+
+void KernelOps::trim_ready(int64_t keep) {
+    if (keep >= backed_positions_ && !m_.kv_pool(card_).capped) return;
+    keep = std::min(keep, backed_positions_);
     core::OnDevice here(dev_);
     for (int il = 0; il < g_.n_layers; ++il)
         if (!pk_[(size_t) il].empty()) pk_[(size_t) il].trim(keep > 0 ? rows_of(il, keep) : 0, m_.kv_pool(card_));

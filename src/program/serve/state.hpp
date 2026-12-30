@@ -235,6 +235,7 @@ public:
     /// later command happens to arrive.
     virtual double next_park_due() const { return -1.0; }
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
+    bool ssd_idle_only() const { return o.kv_floor > 0 && o.conversation_cache_mib == 0 && disk.enabled(); }
     virtual bool expire_idle_conversations() { return false; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS

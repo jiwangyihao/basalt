@@ -252,8 +252,15 @@ public:
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
 
-    void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
+    int64_t mapped_positions() const override { return backed_positions_; }
+    void trim_positions() override {
+        if (!m_.kv_pool(card_).capped) trim_to(m_.keep_positions(backed_positions_, card_));
+    }
     void trim_to(int64_t keep) override;
+    void trim_ready(int64_t keep);
+    void reap_trim();
+    int64_t pending_keep_ = -1;
+    std::vector<cudaEvent_t> trim_fences_;
     uint64_t kv_backing() const override;
     uint64_t kv_pool_held() const override;
     uint64_t kv_growth(int64_t positions) const override;

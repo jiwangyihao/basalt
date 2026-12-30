@@ -26,56 +26,7 @@ static bool independent_image_input(const std::string& output, const std::string
     return !fs::equivalent(dst, src, ec) && !ec;
 }
 
-// Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
-bool SessionRuntime::swap_out(int b) {
-    BSlot& sl = bs[(size_t) b];
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    basalt::core::RunningState rs;
-    basalt::model::Result r = s.running_state(sl.p, true, rs);
-    if (r.ok()) r = s.save_cells(sl.swap, sl.p);
-    if (r.ok()) {   // the running state too (its head, then its regions): the session's own buffers go back with its cells
-        sl.swap_state.resize(rs.bytes());
-        std::copy(rs.head.begin(), rs.head.end(), sl.swap_state.begin());
-        if (std::string e; !basalt::core::running_copy_out(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
-    }
-    if (!r.ok()) {
-        basalt::log::warn("basalt serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
-        sl.swap.clear();
-        sl.swap_state.clear();
-        return false;
-    }
-    s.kv_trim(0);
-    sl.swapped = true;
-    if (!sl.trace_request.id.empty()) ++sl.trace_request.swaps_out;
-    ++preempted_total_;
-    basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
-                      s.kv_pool_line().c_str());
-    return true;
-}
-
-// A request that no single running slot's end can make room for (its pool's free room plus that slot's backing) takes
-// its room from the newest running slots (preempted: they resume, oldest first, once the pool backs them); a request
-// whose room a running slot's end will cover waits for that end. Models without a pool-fit check fall back to comparing
-// against the longest running conversation. `refused` is the pool's refusal of the request: returned as it is when no
-// slot is preempted, so the request ends with the pool's own reason.
-basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
-    std::vector<RunningSlotCandidate> running;
-    for (int i = 0; i < (int) bs.size(); ++i)
-        if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped) {
-            running.push_back({i, bs[(size_t) i].p, (int64_t) bs[(size_t) i].t0.time_since_epoch().count(),
-                               sessions_[(size_t) b]->kv_fits_after(positions, *sessions_[(size_t) i])});
-        }
-    basalt::model::Result r = std::move(refused);
-    const std::vector<int> order = preempt_order(positions, running);
-    if (order.empty()) return r;
-    for (const int y : order) {
-        if (!swap_out(y)) continue;
-        r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
-    }
-    return r;
-}
-
+// Active decodes never donate their state to another admission.
 // A preempted slot back on the card when the pool backs its cells and its next window; false while it cannot.
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
@@ -152,13 +103,7 @@ void SessionRuntime::sched_note() {
     std::fflush(stdout);
 }
 
-// Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
-// first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
-// again; when nothing newer is left to preempt it sits out the round. When none can run, including when every active
-// slot is swapped and none could resume, the newest such request ends (finish `room`): its conversation stays cached,
-// so the next round's room comes from it. When every active slot is swapped and none resumes, a bounded grace first
-// lets a pending release (a PFREE of a partial read, a slot ending) or a re-admission free room before `room` ends
-// requests. While no slot can run beside a disk write, a bounded heartbeat says which slots wait for room.
+// Only idle slots may be reclaimed; a stalled active set is an invariant failure.
 namespace {
 constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
 }
@@ -201,21 +146,6 @@ bool SessionRuntime::next_batch_window() {
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
-        // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
-            const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped) continue;
-            // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
-            bool job_in_flight = false;
-            for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
-            if (!drain_split_pipeline()) return false;
-            if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
-                r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
-            }
-            if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
-            r = pool_back(b, want, true);
-        }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
@@ -235,11 +165,8 @@ bool SessionRuntime::next_batch_window() {
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
-    // Every active slot is swapped and none could resume: no running slot can give room back, so this is the same
-    // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`), after a
-    // bounded grace so a pending PFREE/release can free a partial or idle holder first.
-    const bool all_swapped_blocked = ready == 0 && newest < 0 && newest_swapped >= 0;
-    if (all_swapped_blocked) newest = newest_swapped;
+    if (newest < 0) newest = newest_swapped;
+    if (ready || newest < 0) swapped_room_since_ = Clock::time_point{};
     if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
         const Clock::time_point now = Clock::now();
         if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
@@ -254,31 +181,20 @@ bool SessionRuntime::next_batch_window() {
         }
         return true;
     }
-    if (all_swapped_blocked) {
-        const Clock::time_point now = Clock::now();
-        if (swapped_room_since_.time_since_epoch().count() == 0) {
-            swapped_room_since_ = now;
-            basalt::log::info("basalt serve", "KV pool: every active slot is swapped; waiting up to %lld ms for a release before ending slot %d's request",
-                              (long long) kSwappedRoomGrace.count(), newest_swapped);
-        }
-        if (now - swapped_room_since_ < kSwappedRoomGrace) {
-            sched_note();
-            return true;
-        }
-    } else {
-        swapped_room_since_ = Clock::time_point{};
-    }
     if (ready == 0 && newest >= 0) {
-        basalt::log::warn("basalt serve", "KV pool: every active slot waits for room; slot %d's request ends at %lld positions",
-                          newest, (long long) bs[(size_t) newest].p);
-        end_slot(newest, "room");
-        pool_ready_[(size_t) newest] = 1;
-        // The last active slot left: the next batch must start its own grace, not inherit the expired one. While other
-        // slots remain blocked in this batch the timer stays expired so they end newest-first without another wait.
-        if (!batch_running()) swapped_room_since_ = Clock::time_point{};
-        std::fflush(stdout);
+        const auto now = Clock::now();
+        if (swapped_room_since_ == Clock::time_point{}) {
+            swapped_room_since_ = now;
+            // pool_back already tried pool_idle. Release dormant partial reads once.
+            const bool released = release_partials(newest);
+            basalt::log::warn("basalt serve", "KV_STALL active=%zu ready=0 partial_release=%d; retry without eviction",
+                              order.size(), int(released));
+        }
         sched_note();
-        return true;
+        if (now - swapped_room_since_ < kSwappedRoomGrace) return true;
+        emit_err("KV_INVARIANT: no runnable active slot after idle reclaim (slot=%d pos=%lld); no eviction",
+                 newest, (long long) bs[(size_t) newest].p);
+        return false;
     }
     const bool ok = batch_round();
     sched_note();
