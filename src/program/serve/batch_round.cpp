@@ -692,17 +692,26 @@ bool Runtime::batch_round() {
         for (const size_t i : group) group_rows += rows[i];
         const Clock::time_point tw0 = Clock::now();
         Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
+        evidence::Batch measured;
+        if (evidence::enabled()) for (const size_t i : group) {
+            const auto& sl = bs[(size_t)act[i]];
+            measured.add(sl.trace_request, wins[i].reading || sl.gate != nullptr);
+        }
         {
             const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
             {
                 if (group.size() == 1) {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    measured.start();
                     if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+                    measured.complete();
                 } else {
                     std::vector<basalt::model::DecodeRequest> rq;
                     for (const size_t i : group) rq.push_back(wins[i].d);
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    measured.start();
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+                    measured.complete();
                 }
             }
             tw1 = Clock::now();

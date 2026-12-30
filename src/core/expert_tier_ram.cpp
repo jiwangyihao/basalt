@@ -363,6 +363,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
 }
 
 bool ExpertTier::attach(std::string& err) {
+    if (!mounted_.empty()) return open_route(err);
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;

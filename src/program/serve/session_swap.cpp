@@ -46,6 +46,7 @@ bool SessionRuntime::swap_out(int b) {
     }
     s.kv_trim(0);
     sl.swapped = true;
+    if (!sl.trace_request.id.empty()) ++sl.trace_request.swaps_out;
     ++preempted_total_;
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
                       s.kv_pool_line().c_str());
@@ -118,6 +119,10 @@ bool SessionRuntime::swap_in(int b) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.swapped = false;
+    if (!sl.trace_request.id.empty()) {
+        ++sl.trace_request.swaps_in;
+        sl.trace_request.swap_tokens += sl.p;
+    }
     basalt::log::info("basalt serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
     return true;
 }

@@ -46,6 +46,7 @@ namespace basalt::models::deepseek41 {
 
 struct DevTensor {
     void* ptr = nullptr;
+    bool borrowed = false;   // Keeper owns the immutable VMM page, not this model.
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;

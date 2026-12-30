@@ -164,6 +164,9 @@ Flow Request::restore() {
     // solo session that carries the slot's state, with the slot's own conversation bookkeeping swapped in
     // for the request (the solo one is put back after it)
     slot_b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
+    trace_request.slot = std::max(0,slot_b);
+    evidence::dispatch(trace_request,n,runtime_.o.max_context);
+    bool restored_disk = false;
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
     batch_first = in_slot && !solo_req;
@@ -431,6 +434,7 @@ Flow Request::restore() {
                                   "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
             }
             incoming.emplace(std::move(image));
+            restored_disk = true;
             in_tokens = on_disk.tokens;
             in_live = true;
         }
@@ -544,6 +548,7 @@ Flow Request::restore() {
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
             resume = slot_tokens;
+            trace_request.source = "slot";
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
                          "%.1f ms", slot_source, (long long) slot_tokens,
@@ -572,6 +577,7 @@ Flow Request::restore() {
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+        if (incoming) trace_request.source = restored_disk ? "disk" : "ram";
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
@@ -656,6 +662,9 @@ Flow Request::restore() {
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
+    if (resume == 0) trace_request.source = "none";
+    else if (trace_request.source == "none") trace_request.source = from_live ? "live" : "checkpoint";
+    if (trace_request.source == "disk" || trace_request.source == "ram") trace_request.restored = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
     runtime_.pp_total = n;

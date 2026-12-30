@@ -490,7 +490,7 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return mounted_gpu_count_ + live_base() + (int64_t) n_layers_ * ext_per_layer_; }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -732,6 +732,15 @@ private:
     void peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const;
 
     const ExpertTierSpec s_;
+    bool prepare_runtime(OpenProbe& p, std::string& err);
+    bool mount_experts(std::string& err);
+    bool finish_placement(OpenProbe& p, uint64_t avail, uint64_t ram_floor, uint64_t est_ram_bytes,
+                          bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads, std::string& err);
+    std::vector<const uint8_t*> mounted_;  ///< immutable expert addresses indexed by layer/expert
+    uint64_t mounted_gpu_bytes_ = 0, mounted_ram_bytes_ = 0;
+    std::vector<void*> keeper_pins_;   ///< Only registrations owned by this worker.
+    uint8_t* keeper_stage_ = nullptr;   ///< Host mirror of the two private H2D banks, if needed.
+    int64_t mounted_gpu_count_ = 0;
     core::ExpertCache cache_;
     int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
     int n_layers_ = 0, n_expert_ = 0;

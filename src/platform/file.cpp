@@ -1,3 +1,4 @@
+#include "basalt/platform/keeper.hpp"
 // src/platform/file.cpp - see include/basalt/platform/file.hpp.
 //
 // One implementation per platform behind one spelling per call. The Linux half is the plain POSIX call the engine
@@ -397,11 +398,12 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
 }
 
 int open_fd_utf8(const std::string& path) {
+    if (keeper::enabled() && (!keeper::ready() || keeper::mapped(path))) return keeper::open(path);
     return ::open(path.c_str(), O_RDONLY);
 }
 
 void close_fd(int fd) {
-    if (fd >= 0) ::close(fd);
+    if (fd >= 0 && !keeper::logical(fd)) ::close(fd);
 }
 
 bool absolute_path(const std::string& path, std::string& out) {
@@ -443,10 +445,19 @@ std::string temp_dir() {
 }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
+    if (keeper::logical(fd)) {
+        if (keeper::read(fd, dst, n, off)) return (int64_t) n;
+        errno = EIO;
+        return -1;
+    }
     return (int64_t) ::pread(fd, dst, n, (off_t) off);
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
+    if (keeper::enabled() && (!keeper::ready() || keeper::mapped(path))) {
+        out = keeper::size(keeper::open(path));
+        return out != 0;
+    }
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
     out = (uint64_t) st.st_size;
@@ -471,6 +482,7 @@ int open_unbuffered(int fd) {
     if (fd < 0) return -1;
     // The descriptor's own path, reopened: /proc/self/fd names the file a descriptor stands for, so this is a second
     // handle on it with the unbuffered flag, and the first keeps its mapping and its cached reads.
+    if (keeper::logical(fd)) return -1;
     const std::string self = "/proc/self/fd/" + std::to_string(fd);
     return ::open(self.c_str(), O_RDONLY | O_DIRECT);
 }
@@ -478,6 +490,7 @@ int open_unbuffered(int fd) {
 int open_unbuffered(const std::string& path) {
     // The same flag taken from the path directly. A file system that refuses it answers -1, and the caller reads the
     // bytes cached, which is the copy the flag exists to avoid.
+    if (keeper::enabled() && (!keeper::ready() || keeper::mapped(path))) return -1;
     return ::open(path.c_str(), O_RDONLY | O_DIRECT);
 }
 

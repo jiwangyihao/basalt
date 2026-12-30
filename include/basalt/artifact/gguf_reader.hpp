@@ -34,6 +34,7 @@
 #include "basalt/artifact/gguf_split.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/keeper.hpp"
 
 namespace basalt {
 
@@ -522,6 +523,8 @@ inline void gguf_register_virtual(const std::string& path, std::shared_ptr<const
     gguf_virtual_registry()[path] = std::move(v);
 }
 
+inline uint64_t tensor_payload_bytes(const TensorInfo& t);
+
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
@@ -562,7 +565,13 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (logical_fd_ < 0) return base_ + data_start_ + t.offset;
+        bool device = false;
+        const auto* ptr = platform::keeper::span(logical_fd_, t.offset, tensor_payload_bytes(t), device, false);
+        if (!ptr || device) throw std::runtime_error("GGUF: invalid Keeper tensor span " + t.name);
+        return ptr;
+    }
 
 private:
     void open() {
@@ -572,17 +581,20 @@ private:
         const auto& reg = gguf_virtual_registry();
         const auto it = range_bytes_ ? reg.end() : reg.find(path_);
         const bool is_virtual = it != reg.end();
-        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
-        if (!m) throw std::runtime_error(why);
-        map_ = std::move(*m);
-        base_ = map_.data();
-        size_ = map_.size();
-        if (range_bytes_) {
-            if (range_off_ > size_ || range_bytes_ > size_ - range_off_) throw std::runtime_error("GGUF: range past the end of " + path_);
-            base_ += range_off_;
-            size_ = range_bytes_;
-            parse();
-            return;
+        const auto& source = is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_;
+        if (is_virtual && platform::keeper::enabled()) {
+            logical_fd_ = platform::keeper::open(source);
+            size_ = platform::keeper::size(logical_fd_);
+            if (!size_) throw std::runtime_error("GGUF: missing Keeper source " + source);
+        } else {
+            platform::MapOptions window;
+            window.offset = range_off_;
+            window.bytes = range_bytes_;
+            auto m = platform::MappedFile::open_ro(source, &why, window);
+            if (!m) throw std::runtime_error(why);
+            map_ = std::move(*m);
+            base_ = map_.data();
+            size_ = map_.size();
         }
         if (is_virtual) {
             virtual_ = true;
@@ -659,6 +671,7 @@ private:
     uint32_t version_ = 0;
     platform::MappedFile map_;
     bool virtual_ = false;
+    int logical_fd_ = -1;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

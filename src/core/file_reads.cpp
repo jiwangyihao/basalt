@@ -1,3 +1,4 @@
+#include "basalt/platform/keeper.hpp"
 // src/core/file_reads.cpp - expert blobs read from the pack into RAM places, off the caller's thread.
 #include "basalt/core/file_reads.hpp"
 
@@ -37,7 +38,9 @@ FileReads::~FileReads() {
 bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
+    if (platform::keeper::logical(fd)) {
+        // Read the immutable logical source on the normal buffered thread, never reopen the pack.
+    } else if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";

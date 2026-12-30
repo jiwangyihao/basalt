@@ -1,3 +1,5 @@
+#include "basalt/platform/keeper.hpp"
+#include "basalt/platform/finished.hpp"
 #ifdef SHARDSPRINT_EXT
 #include "hooks.hpp"
 #endif
@@ -141,7 +143,7 @@ DsModel::~DsModel() {
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
     for (auto& [name, t] : dev_) {
-        if (!t.ptr) continue;
+        if (!t.ptr || t.borrowed) continue;
         core::OnDevice here(t.device);
         cudaFree(t.ptr);
     }
@@ -152,7 +154,9 @@ DsModel::~DsModel() {
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
-    const int dense_file = plan.file_fd(embd_fd_);
+    const bool reuse = platform::keeper::finished_requested();
+    if (reuse && !platform::keeper::finished_open(err)) return false;
+    const int dense_file = reuse ? -1 : plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -168,6 +172,16 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
+        if (reuse) {
+            const platform::keeper::Weight w{"dense", name, t.type, d.type, t.offset, t.bytes, t.shape, {}, d.bytes, 0};
+            const auto* page = platform::keeper::finished_span(w, d.device, err);
+            if (!page) return false;
+            d.ptr = const_cast<uint8_t*>(page);
+            d.borrowed = true;
+            total += d.bytes;
+            dev_.emplace(name, std::move(d));
+            continue;
+        }
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
@@ -193,7 +207,12 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
 #ifdef SHARDSPRINT_EXT
-        if (shardsprint::table.data()) return shardsprint::dispatch(*engram_, e, ple_ram, err);
+        if (shardsprint::table.rows()) {
+            if (shardsprint::table.data() || ple_ram) return shardsprint::dispatch(*engram_, e, ple_ram, err);
+            if (!shardsprint::validate(e, err)) return false;
+            basalt::log::info("basalt deepseek41", "external Engram: native direct, row_bytes=%u, inflight=256, cache_rows=%u",
+                              e.row_bytes, (unsigned) tiers_.ple_row_cache);
+        }
         if (!ple_ram && !shardsprint::allow_direct(e.path, err)) return false;
 #endif
         if (ple_ram) {
@@ -286,7 +305,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
-    s.diag_tier_frozen = tiers_.diag_tier_frozen;
+    s.diag_tier_frozen = platform::keeper::logical(s.fd) || tiers_.diag_tier_frozen;
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
@@ -799,6 +818,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         desc_.expert_down_type.push_back(e.d_type);
     }
     // each section is read from the part that holds it: the tensors of `gguf` from one, the experts from another
+    if (platform::keeper::enabled() && req.gpus.cards.size() > 1)
+        return {model::Status::Error, "Keeper requires a single GPU"};
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
@@ -907,6 +928,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (r.ok() && sessions.size() > 1) check_floors();
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
+    if (r.ok() && platform::keeper::finished_requested()) {
+        if (!platform::keeper::finished_complete(err)) return {model::Status::Error, err};
+        basalt::log::info("basalt deepseek41", "F1 all requested dense and drafter weights bound; no private weight upload");
+    }
     return r;
 }
 

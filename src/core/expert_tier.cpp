@@ -1,3 +1,4 @@
+#include "basalt/platform/keeper.hpp"
 // src/core/expert_tier.cpp - the routed-expert tiers.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
@@ -64,6 +65,8 @@ ExpertTier::~ExpertTier() {
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
     close_fetch_scratch();
+    if (keeper_stage_) cudaFreeHost(keeper_stage_);
+    for (void* ptr : keeper_pins_) cudaHostUnregister(ptr);
     close_direct_staging();
     close_promo_stage();
     if (gap_ev_) cudaEventDestroy(gap_ev_);
@@ -260,6 +263,18 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     OpenProbe p;
     if (!probe_open(reserve, h_rows, /*planned_vram_on_dev=*/0, p, err)) return false;
+    if (platform::keeper::logical(s_.fd)) {
+        if (device_ != 0 || !peers_.empty() || !frozen() || s_.name != "deepseek41") {
+            err = "Keeper requires frozen DeepSeek41 on device 0";
+            return false;
+        }
+        homes_ = {};
+        main_homes_ = 0;
+        reserve_ = p.reserve.beside_homes;
+        modules_ = p.reserve.modules;
+        base_lo_.assign((size_t) n_layers_ + 1, 0);
+        return prepare_runtime(p, err) && mount_experts(err);
+    }
 
     platform::HostMemory hm;
     uint64_t free_raw = 0, avail = 0, usable_phys = 0;   // usable_phys drops the commit bound (file cache takes no commit)
@@ -586,6 +601,11 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
                     ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
     }
+    if (!prepare_runtime(p, err)) return false;
+    return finish_placement(p, avail, ram_floor, est_ram_bytes, ram_given, log_ram_floor, commit_short, reads, err);
+}
+
+bool ExpertTier::prepare_runtime(OpenProbe& p, std::string& err) {
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -682,6 +702,92 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
+    return true;
+}
+
+bool ExpertTier::mount_experts(std::string& err) {
+    mounted_.resize(res_.size());
+    ram_idx_.assign(res_.size(), -1);
+    last_miss_.assign(res_.size(), 0);
+    if (s_.admit_uses > 0) uses_.assign(res_.size(), 0);
+    size_t gpu = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int e = 0; e < n_expert_; ++e) {
+            const size_t i = (size_t) l * n_expert_ + e;
+            bool device = false;
+            const uint64_t bytes = blob_bytes_at(l, e);
+            mounted_[i] = platform::keeper::span(s_.fd, blob_off_at(l, e), bytes, device, true);
+            if (!mounted_[i]) {
+                err = "Keeper missing expert at layer " + std::to_string(l) + " id " + std::to_string(e);
+                return false;
+            }
+            if (device) {
+                res_[i] = (int32_t) i;   // read-only index; no mutable cache slots exist
+                mounted_gpu_bytes_ += bytes;
+                ++gpu;
+            } else {
+                ram_idx_[i] = e;
+                mounted_ram_bytes_ += bytes;
+            }
+        }
+    }
+    mounted_gpu_count_ = (int64_t) gpu;
+    if (s_.host.ram_only) s_.host.ram_only();
+    basalt::log::info(s_.area.c_str(), "Keeper experts: GPU %zu, RAM %zu, file 0", gpu, mounted_.size() - gpu);
+    // Keeper owns all permanent slots. Only the two worker-local banks are writable.
+    constexpr size_t bank = 128ull << 20;
+    const uint64_t floor = std::max<uint64_t>(free_floor_, 5ull << 30) + (192ull << 20);
+    size_t avail = 0, total = 0;
+    if (!mounted_ram_bytes_ || cudaMemGetInfo(&avail, &total) != cudaSuccess || avail <= floor + 2 * bank)
+        return true;
+    if (cudaEventCreateWithFlags(&fetch_done_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_done_ev_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaMalloc(&fetch_scratch_, 2 * bank) != cudaSuccess) {
+        (void) cudaGetLastError();
+        close_fetch_scratch();
+        return true;
+    }
+    // Coalesce adjacent CPU spans only. Never register a gap or an IPC device address.
+    std::vector<std::pair<uintptr_t, size_t>> ranges;
+    for (size_t i = 0; i < mounted_.size(); ++i) if (ram_idx_[i] >= 0)
+        ranges.emplace_back(reinterpret_cast<uintptr_t>(mounted_[i]), blob_bytes_at(int(i / n_expert_), int(i % n_expert_)));
+    std::sort(ranges.begin(), ranges.end());
+    int ro = 0;
+    bool direct = cudaDeviceGetAttribute(&ro, cudaDevAttrHostRegisterReadOnlySupported, device_) == cudaSuccess && ro;
+    for (size_t i = 0; direct && i < ranges.size();) {
+        const uintptr_t addr = ranges[i].first;
+        size_t bytes = ranges[i++].second;
+        while (i < ranges.size() && ranges[i].first == addr + bytes) bytes += ranges[i++].second;
+        void* ptr = reinterpret_cast<void*>(addr);
+        direct = cudaHostRegister(ptr, bytes, cudaHostRegisterReadOnly) == cudaSuccess;
+        if (direct) keeper_pins_.push_back(ptr);
+    }
+    if (!direct) {
+        (void) cudaGetLastError();
+        for (void* ptr : keeper_pins_) cudaHostUnregister(ptr);
+        keeper_pins_.clear();
+        if (cudaMallocHost(&keeper_stage_, 2 * bank) != cudaSuccess) {
+            (void) cudaGetLastError();
+            close_fetch_scratch();
+            return true;
+        }
+    }
+    if (cudaMemGetInfo(&avail, &total) != cudaSuccess || avail <= floor) {
+        if (keeper_stage_) cudaFreeHost(keeper_stage_);
+        keeper_stage_ = nullptr;
+        for (void* ptr : keeper_pins_) cudaHostUnregister(ptr);
+        keeper_pins_.clear();
+        close_fetch_scratch();
+        return true;
+    }
+    fetch_scratch_banks_ = 2;
+    fetch_scratch_bank_bytes_ = bank;
+    basalt::log::info(s_.area.c_str(), "Keeper private H2D: 2x128 MiB, source=%s", direct ? "readonly" : "staged");
+    return true;
+}
+
+bool ExpertTier::finish_placement(OpenProbe& p, uint64_t avail, uint64_t ram_floor, uint64_t est_ram_bytes,
+                                  bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads, std::string& err) {
     if (!load_ram(reads, err)) return false;
     // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
     const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
@@ -915,6 +1021,7 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     int dev = device_;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    if (!mounted_.empty()) return {{dev, gpu_slots(), mounted_gpu_bytes_}};
     std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
@@ -922,6 +1029,7 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 }
 
 uint64_t ExpertTier::ram_bytes() const {
+    if (!mounted_.empty()) return mounted_ram_bytes_;
     if (ram_.empty() || cover_ <= 0) return 0;
     uint64_t n = 0;
     for (int l = 0; l < n_layers_; ++l) n += ram_span(l);
@@ -929,6 +1037,7 @@ uint64_t ExpertTier::ram_bytes() const {
 }
 
 int64_t ExpertTier::gpu_slots() const {
+    if (!mounted_.empty()) return mounted_gpu_count_;
     int64_t n = slots();
     for (const auto& p : peers_)
         if (p) n += p->cache().slots();

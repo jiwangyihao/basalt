@@ -85,6 +85,13 @@ Flow Request::parse() {
             if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
+            if (key == "evidence_id" && evidence::enabled()) {
+                if (!trace_request.id.empty() || !evidence::safe(tok.substr(eq+1))) {
+                    std::puts("ERR invalid evidence_id"); return Flow::next;
+                }
+                trace_request.id = tok.substr(eq+1);
+                continue;
+            }
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "script_filter") {
@@ -252,6 +259,9 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    if (evidence::enabled() && !evidence::claim(trace_request.id)) {
+        std::puts("ERR missing or duplicate evidence_id, or unavailable evidence sink"); return Flow::next;
+    }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;

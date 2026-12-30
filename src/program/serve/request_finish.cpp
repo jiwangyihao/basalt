@@ -132,6 +132,8 @@ Flow Request::complete() {
     // stopped it part-way
     fresh = n - resume;
     read_n = cancelled ? std::clamp<int64_t>(runtime_.pp_reached - resume, 0, fresh) : fresh;
+    trace_request.reused = resume;
+    trace_request.recomputed = read_n;
     // DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafts offered> <reused> [hits] [lookups]
     //      [RAM blobs] [file blobs] [file MB]   (file tiers; appended, so an older server reads the rest)
     //      [prompt tokens read]   (fewer than <prompt> - <reused> when a cancel stopped the read)
@@ -212,6 +214,7 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.trace_request = trace_request;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
             sl.x = x;
@@ -325,6 +328,8 @@ Flow Request::complete() {
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
+        if (!trace_request.id.empty() && yielded_at < 0 && !ram_out)
+            evidence::finish(trace_request, runtime_.evidence_snapshot(trace_request.slot));
     }
 
     return Flow::next;

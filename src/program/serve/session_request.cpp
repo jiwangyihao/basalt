@@ -155,7 +155,11 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     req_sp.counter = window_counter(draws_, e0);
     tree_acc_ = -1;
     if (T > 1 && e0 == 0 && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
+    evidence::Batch measured;
+    measured.add(trace_request, e0 != 0 || ppl != nullptr);
+    measured.start();
     const basalt::model::Result r = rt_.session().decode_window(d);
+    if (r.ok()) measured.complete();
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
     refused_ = r.status == basalt::model::Status::Refused;

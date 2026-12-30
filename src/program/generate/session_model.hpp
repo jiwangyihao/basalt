@@ -15,6 +15,6 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
 std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter);
 
 /// A model served through its sessions, to its exit code.
-int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter);
+int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter, bool preflight = false);
 
 }  // namespace basalt::program::generate

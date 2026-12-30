@@ -203,7 +203,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const core::ModelFile::Section* sec = p.file.find(section);
         if (!sec) {
 #ifdef SHARDSPRINT_EXT
-            if (shardsprint::table.data() && name == "per_layer_token_embd.weight" && section == "engram") continue;
+            if (shardsprint::table.rows() && name == "per_layer_token_embd.weight" && section == "engram") continue;
 #endif
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;

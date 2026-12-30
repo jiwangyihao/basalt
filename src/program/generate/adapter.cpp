@@ -5,6 +5,7 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "../../models/deepseek41/pack.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_cache.hpp"
@@ -22,6 +23,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/finished.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -423,9 +425,50 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
             lreq.expert_profile = o.expert_profile_save;
     }
     const std::string key = profile_key(model_file.meta());
+    bool frozen = false;
+    if (basalt::platform::keeper::enabled() && o.arch == "deepseek41") {
+        namespace ds = basalt::models::deepseek41;
+        ds::Pack pack;
+        if (!ds::open_pack(o.model, pack, err)) return false;
+        const auto& geo = pack.geo;
+        const int fd = basalt::platform::keeper::open(pack.experts_range.path);
+        if (fd < 0 || key != "deepseek41-" + std::to_string(geo.n_layers) + "x" + std::to_string(geo.n_expert)) {
+            err = "Keeper: inconsistent expert geometry";
+            return false;
+        }
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        for (const auto& layer : pack.experts) {
+            for (int e = 0; e < geo.n_expert; ++e) {
+                const auto off = layer.blob_offset(e), len = layer.blob_size(e);
+                bool device = false;
+                if (!basalt::platform::keeper::span(fd, pack.experts_range.offset + off, len, device, true)) {
+                    err = "Keeper: missing or nonresident expert";
+                    return false;
+                }
+                spans.emplace_back(off, off + len);
+            }
+        }
+        std::sort(spans.begin(), spans.end());
+        for (size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].first < spans[i-1].second) { err = "Keeper: overlapping experts"; return false; }
+        }
+        if (!lreq.expert_profile.empty()) {
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            int64_t slots = 0;
+            if (!basalt::core::read_expert_profile(basalt::core::FileRange(lreq.expert_profile), geo.n_layers,
+                                                   geo.n_expert, ranked, slots, err)) return false;
+        }
+        if (basalt::platform::keeper::finished_requested() && !basalt::platform::keeper::finished_open(err)) return false;
+        frozen = !spans.empty();
+    }
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
+            if (frozen) {
+                // The frozen main tier never uses a ranking for placement. A trimmed drafter still does.
+                if (name == key + ".prof" || !model_file.find("dspark/gguf") || o.spec < 2 ||
+                    !o.spec_oracle.empty() || o.draft_experts == 0 || o.draft_experts == 128) continue;
+            }
             if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
         }
         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
@@ -434,7 +477,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
             return false;
         }
     }
-    if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
+    if (!frozen && lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
         const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
@@ -506,7 +549,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     return basalt::model::memory_json(adapter, std::move(ask));
 }
 
-int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& model_adapter) {
+int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& model_adapter, bool preflight) {
     const basalt::model::ModelAdapter* adapter = &model_adapter;
     basalt::core::ModelFile model_file;
     {
@@ -529,15 +572,28 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (g_diag_logits == nullptr) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
     }
     try {
+        if (preflight) basalt::log::info("preflight", "model metadata registered");
         const basalt::GgufFile model_gguf(o.native_shards.front());
         std::string err = adapter->validate(model_gguf);
         if (!err.empty()) return fatal_start_error(err);
         const basalt::model::ModelDesc desc = adapter->describe(model_gguf);
+        if (preflight) basalt::log::info("preflight", "virtual GGUF validated and described");
         g_n_vocab = desc.n_vocab;
         basalt::model::Started started;
         const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
         if (std::string err; !load_request(o, model_file, *adapter, lreq, err)) return fatal_start_error(err);
+        if (preflight) {
+            basalt::log::info("preflight", "request and profiles checked; Keeper=%d", int(basalt::platform::keeper::enabled()));
+            const auto range = model_file.range("dspark/gguf");
+            if (!range.empty()) {
+                const basalt::GgufFile draft(range.path, range.offset, range.bytes);
+                if (draft.version() != 3) return 2;
+            }
+            std::printf("PREFLIGHT %s virtual=%d dspark=%d layers=%lld experts=%lld\n", adapter->arch(),
+                        int(model_gguf.is_virtual()), int(!range.empty()), (long long) desc.n_layers, (long long) desc.n_expert);
+            return 0;
+        }
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it

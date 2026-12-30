@@ -25,6 +25,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/evidence.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -547,6 +548,7 @@ public:
     std::string line{};
     // ---- the slots: the slots of the batch windows
     struct BSlot {
+        evidence::Request trace_request;
         bool active = false, stop = false;
         double resume_said = -1;       ///< the busy clock when a failed resume was last logged (once a second)
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
@@ -644,6 +646,7 @@ public:
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
+    evidence::Snapshot evidence_snapshot(int current);
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
     /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
     /// (select_slot_checkpoints).

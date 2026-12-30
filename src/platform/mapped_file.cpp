@@ -1,3 +1,4 @@
+#include "basalt/platform/keeper.hpp"
 // src/platform/mapped_file.cpp - see include/basalt/platform/mapped_file.hpp.
 #include "basalt/platform/mapped_file.hpp"
 
@@ -88,6 +89,16 @@ std::optional<MappedFile> MappedFile::open_ro(const std::string& path, std::stri
     };
     const int fd = open_fd_utf8(path);
     if (fd < 0) return fail("cannot open");
+    if (keeper::logical(fd)) {
+        MappedFile m;
+        m.file_size_ = keeper::size(fd);
+        if (opt.offset >= m.file_size_) return fail("invalid Keeper offset");
+        m.size_ = opt.bytes ? opt.bytes : m.file_size_ - opt.offset;
+        bool device = false;
+        m.data_ = keeper::span(fd, opt.offset, m.size_, device, false);
+        if (!m.data_ || device) return fail("not a contiguous Keeper host range");
+        return m;
+    }
     struct stat st{};
     if (fstat(fd, &st) != 0 || st.st_size < 0) {
         close_fd(fd);

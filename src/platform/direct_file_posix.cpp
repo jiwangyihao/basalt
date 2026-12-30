@@ -1,3 +1,4 @@
+#include "basalt/platform/keeper.hpp"
 // src/platform/direct_file_posix.cpp - POSIX/io_uring backend for DirectFile.
 #if !defined(_WIN32)
 #include "basalt/platform/direct_file.hpp"
@@ -513,6 +514,10 @@ DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
 bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+    if (keeper::enabled() && (!keeper::ready() || keeper::mapped(path))) {
+        err = "Keeper: direct file reopen disabled";
+        return false;
+    }
     close();
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here

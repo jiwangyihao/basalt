@@ -14,6 +14,7 @@ public:
 
 protected:
     Runtime& runtime_;
+    evidence::Request trace_request;
     using BSlot = Runtime::BSlot;
     using SlotHeld = Runtime::SlotHeld;
     bool geni{};

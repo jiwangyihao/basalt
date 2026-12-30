@@ -18,12 +18,14 @@
 namespace basalt::core {
 
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
+    if (!mounted_.empty()) return mounted_[(size_t) layer * n_expert_ + e];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
     return file_.data() + blob_off_at(layer, e);
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
+    if (!mounted_.empty()) return mounted_[(size_t) slot];
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
     const int32_t i = (int32_t) (slot - nb);
@@ -789,6 +791,53 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    if (!mounted_.empty()) {
+        // No permanent slots, claims, warm promotions or peer transfers for Keeper.
+        if (!fetch_scratch_ || fetch_scratch_banks_ != 2 || !fetch_scratch_bank_bytes_) return 0;
+        const int bank = fetch_scratch_bank_;
+        const size_t offset = size_t(bank) * fetch_scratch_bank_bytes_;
+        int misses = 0;
+        for (int i = 0; i < lk.k; ++i) if (lk.host[i] && !lk.dropped[i]) ++misses;
+        const int regime = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
+        const int quota = core::policy::adaptive_bus_count(misses, 0, bus_share_[regime].load(std::memory_order_relaxed));
+        if (quota <= 0) return 0;
+        if (fetch_scratch_released_[bank]) {
+            // A stream wait alone cannot protect CPU writes into a pinned staging bank.
+            const auto rc = keeper_stage_ ? cudaEventSynchronize(fetch_done_ev_[bank])
+                                          : cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+            if (rc != cudaSuccess) return 0;
+            fetch_scratch_released_[bank] = false;
+        }
+        size_t used = 0;
+        int sent = 0;
+        for (int i = 0; i < lk.k && sent < quota; ++i) {
+            if (!lk.host[i] || lk.dropped[i] || lk.dev[i] || lk.peer[i] || !pinned(layer, lk.experts[i])) continue;
+            const size_t bytes = blob_bytes_at(layer, lk.experts[i]);
+            const size_t stride = (bytes + 255u) & ~size_t(255u);
+            if (!bytes || stride > fetch_scratch_bank_bytes_ - used) continue;
+            const uint8_t* src = lk.host[i];
+            if (keeper_stage_) {
+                auto* stage = keeper_stage_ + offset + used;
+                std::memcpy(stage, src, bytes);
+                src = stage;
+            }
+            auto* dst = fetch_scratch_ + offset + used;
+            if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_stream_) != cudaSuccess) break;
+            used += stride;
+            lk.dev[i] = dst;
+            lk.host[i] = nullptr;
+            lk.fetched[i] = true;
+            ++sent; ++fetched_; --cpu_;
+        }
+        if (sent) {
+            if (cudaEventRecord(fetch_ev_, fetch_stream_) != cudaSuccess) cudaStreamSynchronize(fetch_stream_);
+            fetch_scratch_used_ = true;
+            fetch_main_ = true;
+            fetch_peer_ = nullptr;
+            fetch_active_.store(true, std::memory_order_release);
+        }
+        return sent;
+    }
     if (s_.diag_tier_frozen) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     const bool spilling = reads_.is_open();
@@ -977,6 +1026,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     fetch_scratch_used_ = false;
     if (fetch_done_ev_[bank])
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
+    if (!mounted_.empty() && !fetch_scratch_released_[bank]) cudaStreamSynchronize(main);
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }
 

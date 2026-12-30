@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <iterator>
+#include <sstream>
 
 namespace basalt::program::serve {
 
@@ -535,8 +536,33 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     return true;
 }
 
+evidence::Snapshot Runtime::evidence_snapshot(int current) {
+    evidence::Snapshot out;
+    const size_t count = std::max<size_t>(1,bs.size());
+    uint64_t active=0, idle=0, unmapped=0;
+    bool known=true;
+    for(size_t i=0; i<count; ++i) {
+        const auto kv=slot_session((int)i).kv_by_card();
+        if (kv.empty()) known=false;
+        const bool in_use=(int)i==current || (i<bs.size() && bs[i].active && !bs[i].swapped);
+        for(const auto& card:kv) (in_use?active:idle)+=card.bytes;
+    }
+    if(known){
+        for(const auto& card:slot_session(0).kv_unmapped_by_card()) unmapped+=card.bytes;
+        out.active=active; out.idle=idle; out.unmapped=unmapped;
+    }
+    std::istringstream words(slot_session(0).info_words());
+    for(std::string word; words>>word;) if(word.starts_with("spill_bytes=")){
+        const auto end=word.data()+word.size(); int64_t bytes;
+        const auto parsed=std::from_chars(word.data()+12,end,bytes);
+        if(parsed.ec==std::errc{} && parsed.ptr==end && bytes>=0) out.spill=bytes;
+    }
+    return out;
+}
+
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (!sl.trace_request.id.empty()) evidence::finish(sl.trace_request,evidence_snapshot(b));
     if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
