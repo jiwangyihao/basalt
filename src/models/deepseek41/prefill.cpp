@@ -5,6 +5,7 @@
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
 #include "basalt/core/card_link.hpp"
+#include "basalt/ngram/coalesced.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
@@ -526,7 +527,7 @@ private:
             std::vector<int32_t> ids((size_t) T * n_cols);
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k), sorted_window);
         }
     }
 
@@ -716,7 +717,7 @@ private:
                 ahead_ = EngramReads{};
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
-            if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+            if (next && next_T > 0 && (!sorted_window || pos0+T+next_T<=sorted_window->end)) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there

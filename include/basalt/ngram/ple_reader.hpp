@@ -44,6 +44,7 @@ struct ReaderStats {
     double percentile(double q) const;
 };
 
+struct Coalesced;
 class PleReader {
 public:
     struct Ticket {
@@ -75,7 +76,9 @@ public:
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, const Coalesced* window=nullptr);
+    bool gather(Coalesced&, const int32_t*, size_t) const;
+    bool coalesce(Coalesced&);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err, bool spin = true);

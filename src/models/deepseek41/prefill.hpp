@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+namespace basalt::ngram { struct Coalesced; }
 namespace basalt::model { struct PrefillCallbacks; }
 
 namespace basalt::models::deepseek41 {
@@ -17,6 +18,7 @@ class LayerOps;
 class Prefill {
 public:
     virtual ~Prefill() = default;
+    const ngram::Coalesced* sorted_window=nullptr;
     /// Optional: queued at the start of each layer with its streams [T][4][n_embd], on the chunk's stream.
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.

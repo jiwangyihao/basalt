@@ -524,6 +524,10 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
+            if (!geni && blocks_.empty() && !batch_running) {
+                pr.contiguous_text = pr.total_tokens;
+                pr.sorted_window = &sorted_window_;
+            }
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
             std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' rows in [at, end)
             for (size_t i = next_block_; as_text && i < blocks_.size() && blocks_[i].at < end; ++i) {

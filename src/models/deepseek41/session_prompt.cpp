@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/ngram/coalesced.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -69,6 +70,41 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
+            auto pf = prefill_;
+            struct Clear { Prefill& p; ~Clear() { p.sorted_window=nullptr; } } clear{*pf};
+            if (r.sorted_window && r.contiguous_text>=batched && !r.n_images) {
+                using namespace basalt::ngram;
+                auto& win=*r.sorted_window;
+                const auto& en=m_.pack().engram;
+                const int cols=en.hash.n_cols();
+                const size_t width=en.layers.size()*size_t(cols);
+                const int threshold=ple_setting("BASALT_PLE_COALESCE_MIN_TOKENS",16384,1,1048576);
+                if (win && r.pos+batched>win->end) {
+                    std::vector<uint8_t>().swap(win->data); win->slots.clear(); win->valid=false;
+                }
+                if ((!win || !win->valid) && width && width<=48 && en.row_bytes==144 && en.hash.n_gram<=9 &&
+                    r.contiguous_text>=threshold && Coalesced::available()>=(11ull<<29)) {
+                    try {
+                        auto p=win ? win : std::make_shared<Coalesced>();
+                        int n=std::min(r.contiguous_text,Coalesced::window());
+                        if(p->leased || p->acquire()) for(;n>=batched;n/=2){
+                            p->tokens=n; p->slots.clear();
+                            p->slots.reserve(width*n);
+                            std::vector<int32_t> ids(size_t(n)*cols);
+                            int32_t prev[8]{}; const int np=en.hash.n_gram-1;
+                            for(int j=0;j<np;++j){auto q=r.pos-np+j; if(q>=0 && q<(int64_t)hist_.size())prev[j]=hist_[q];}
+                            bool valid=true;
+                            for(size_t k=0;k<en.layers.size() && valid;++k){
+                                engram_hash(en.hash,(int)k,r.tokens,n,r.pos,r.pos?prev:nullptr,ids.data());
+                                valid=m_.engram_reader().gather(*p,ids.data(),ids.size());
+                            }
+                            if(valid && m_.engram_reader().coalesce(*p)){ p->end=r.pos+n; win=p; break; }
+                            if(!valid || !p->halve) break;
+                        }
+                    } catch (const std::bad_alloc&) { win.reset(); }
+                }
+                pf->sorted_window=win && win->valid ? win.get() : nullptr;
+            }
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();

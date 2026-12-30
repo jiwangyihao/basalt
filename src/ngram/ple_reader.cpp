@@ -7,6 +7,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include "split_engram.hpp"
+#include "basalt/ngram/coalesced.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -671,7 +672,37 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
     if (m > 0) platform::advise_willneed(addrs, sizes, m);
 }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+bool PleReader::gather(Coalesced& win,const int32_t* ids,size_t n) const {
+    const auto& v=impl_->split;
+    if (!v.dir || v.original || n>Coalesced::limit-win.slots.size()) return false;
+    for(size_t i=0;i<n;++i){
+        if(uint32_t(ids[i])>=v.N) return false;
+        uint32_t slot=v.dir[uint32_t(ids[i])];
+        if(slot>>31) continue;
+        if(slot>=v.N-v.H) return false;
+        win.slots.push_back(slot);
+    }
+    return true;
+}
+
+bool PleReader::coalesce(Coalesced& win){
+    auto& m=*impl_;
+    const int gap=ple_setting("BASALT_PLE_COALESCE_GAP_KIB",128,0,1024);
+    const int maxkb=ple_setting("BASALT_PLE_COALESCE_MAX_KIB",1024,4,1024);
+    const int qd=ple_setting("BASALT_PLE_COALESCE_QD",4,1,16);
+    const double start=now_us();
+    bool ok=win.fill(m.split.fd,m.split.cs,gap,maxkb,qd);
+    const double elapsed=now_us()-start;
+    if(win.halve){std::fprintf(stderr,"PLE_HALF tokens=%d unique=%zu\n",win.tokens,win.slots.size());return false;}
+    if(ok) win.record(m.split.N-m.split.H,m.split.cs/PAGE);
+    std::fprintf(stderr,"PLE_SORT ok=%d cold=%llu unique=%zu pages=%llu reads=%llu bytes=%llu payload=%zu gap_kib=%d max_kib=%d qd=%d plan_io_ms=%.3f tokens=%d\n",
+        int(ok),(unsigned long long)win.access,win.slots.size(),(unsigned long long)win.pages,(unsigned long long)win.reads,
+        (unsigned long long)win.bytes,win.data.size(),gap,maxkb,qd,elapsed/1000,win.tokens);
+    if(ok){std::lock_guard<std::mutex> lk(m.mu);m.stats.bytes+=win.bytes;m.stats.reads+=win.reads;m.stats.wait_us+=elapsed;}
+    return ok;
+}
+
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw,const Coalesced* window) {
     Impl& m = *impl_;
     if (m.ram_mode) {
         const uint32_t rb = m.row_bytes;
@@ -719,6 +750,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             }
             if(slot>=m.split.N-m.split.H){m.error="invalid cold slot";break;}
             ++m.cold;
+            if(window) ++window->probes;
+            if(window && !m.split.original) if(const auto* p=window->lookup(slot)){
+                ++window->hits;
+                std::memcpy(dst,p,rb); continue;
+            }
             if(!m.split.original)at=uint64_t(slot/28)*PAGE+(slot%28)*144;
         }
         if (const uint8_t* hit = m.cache.find(rows[i])) {

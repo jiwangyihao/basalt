@@ -223,6 +223,7 @@ public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
     ~SessionRequest() override;
     int cap_slot_ = -1;
+    std::shared_ptr<basalt::ngram::Coalesced> sorted_window_;
 
     static constexpr bool kSpeculates = true;
     /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows
