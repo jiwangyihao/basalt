@@ -19,12 +19,17 @@ struct HotExtra {
         const unsigned char* values = nullptr;
         ~Part() { if (mapping != MAP_FAILED) munmap(mapping, size); }
     };
-    Part parts[4];
+    Part parts[6];
     size_t count = 0;
     HotExtra() {
         const char* dir = getenv("HOT_EXTRA");
         if (!dir || !*dir) return;
+        const char* setting = getenv("HOT_EXTRA_PARTS");
+        if (setting && (!*setting || setting[1] || *setting < '4' || *setting > '6'))
+            throw std::runtime_error("HOT_EXTRA_PARTS must be 4, 5 or 6");
+        const size_t limit = setting ? size_t(*setting - '0') : 4;
         for (auto& part : parts) {
+            if (count == limit) break;
             const std::string path = std::string(dir) + "/part" + std::to_string(count);
             int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd < 0) throw std::runtime_error("extra hot file");

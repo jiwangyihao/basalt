@@ -313,7 +313,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
     if (kv_pool_[(size_t)card].shared_budget) {
         s.shared_pages = &kv_pool_[(size_t)card];
-        if (s.vram_reserve_mib < 3072) s.vram_reserve_mib = 3072;
+        if (s.vram_reserve_mib < 1536) s.vram_reserve_mib = 1536;
     }
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
@@ -913,8 +913,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         auto& p = kv_pool_[0];
         p.shared_budget = mib << 20;
         p.reservoir.shared = true;
-        const uint64_t reserve = std::max<uint64_t>(3072, tiers_.vram_reserve_mib) << 20;
-        const uint64_t extra = reserve - (uint64_t(tiers_.vram_reserve_mib)<<20);
+        const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 1792, 1536);
+        const uint64_t extra = uint64_t(reserve.mib - tiers_.vram_reserve_mib) << 20;
+        tiers_.vram_reserve_mib = reserve.mib;
+        basalt::log::info("basalt deepseek41", "SHARED_POOL reserve_mib=%d", reserve.mib);
         p.pool.set_budget(p.pool.budget()>extra ? p.pool.budget()-extra : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
@@ -958,7 +960,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         }
         if (shared.shared_budget) {
             uint64_t avail = 0;
-            if (!card_free(c,avail) || avail < (3072ull<<20)) return {model::Status::Error,"SHARED_POOL: VRAM reserve"};
+            if (!card_free(c,avail) || avail < (uint64_t(tiers_.vram_reserve_mib) << 20)) return {model::Status::Error,"SHARED_POOL: VRAM reserve"};
             basalt::log::info("basalt deepseek41","SHARED_POOL budget_mib=%llu kv_limit_mib=%llu gran=%llu",
                 (unsigned long long)(shared.shared_budget>>20),(unsigned long long)(shared.kv_limit>>20),
                 (unsigned long long)shared.reservoir.granule());
@@ -1055,7 +1057,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     if (kv_pool_[0].shared_budget) {
         core::OnDevice here(card_device(0));
         size_t avail=0,total=0;
-        if (cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail<(3072ull<<20))
+        if (cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail < (uint64_t(tiers_.vram_reserve_mib) << 20))
             return {model::Status::Error,"SHARED_POOL: post-attach reserve"};
     }
     return {};

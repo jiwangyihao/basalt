@@ -910,7 +910,7 @@ void ExpertTier::open_wave_cache() {
     if (auto* pool=s_.shared_pages) {
         std::lock_guard<std::mutex> lock(pool->mu);
         const size_t g=pool->reservoir.granule();
-        if (!g || !pool->capped || cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail<3072*mib) return;
+        if (!g || !pool->capped || cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail < std::max<size_t>(free_floor_, 1536 * mib)) return;
         cache_stride_=(cache_stride_+g-1)/g*g;
         const auto n=std::min(slot_limit, std::min<size_t>(pool->shared_budget,requested*mib)/cache_stride_);
         if (!n) return;
@@ -991,7 +991,8 @@ bool ExpertTier::mount_experts(std::string& err) {
             }
             ids.push_back(i); total+=bytes;
         }
-        if (!input.eof() || ids.size()!=881 || total!=10549722624ULL || cudaMalloc(&keeper_promoted_,total)!=cudaSuccess) {
+        const bool valid = (ids.size()==881 && total==10549722624ULL) || (ids.size()==1021 && total==12298151424ULL);
+        if (!input.eof() || !valid || cudaMalloc(&keeper_promoted_,total)!=cudaSuccess) {
             err="promotion allocation or layout failed"; return false;
         }
         size_t pos=0;
@@ -1009,10 +1010,18 @@ bool ExpertTier::mount_experts(std::string& err) {
     basalt::log::info(s_.area.c_str(), "Keeper experts: GPU %zu, RAM %zu, file 0", gpu, mounted_.size() - gpu);
     // Keeper owns all permanent slots. Only the two worker-local banks are writable.
     constexpr size_t bank = 128ull << 20;
-    const uint64_t floor = std::max<uint64_t>(free_floor_, 5ull << 30) + (192ull << 20);
+    const uint64_t reserve = s_.shared_pages ? (1536ull << 20) : (5ull << 30);
+    const uint64_t floor = std::max<uint64_t>(free_floor_, reserve) + (192ull << 20);
     size_t avail = 0, total = 0;
-    if (!mounted_ram_bytes_ || cudaMemGetInfo(&avail, &total) != cudaSuccess || avail <= floor + 2 * bank)
+    const auto skipped = [&](const char* reason) {
+        if (s_.shared_pages) basalt::log::warn(s_.area.c_str(),
+            "Keeper private H2D disabled: %s; free_mib=%zu floor_mib=%zu banks_mib=256",
+            reason, avail >> 20, size_t(floor >> 20));
         return true;
+    };
+    if (!mounted_ram_bytes_) return skipped("no host experts");
+    if (cudaMemGetInfo(&avail, &total) != cudaSuccess) return skipped("memory query failed");
+    if (avail <= floor + 2 * bank) return skipped("insufficient space before allocation");
     if (cudaEventCreateWithFlags(&ready_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ready_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_done_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -1020,7 +1029,7 @@ bool ExpertTier::mount_experts(std::string& err) {
         cudaMalloc(&fetch_scratch_, 2 * bank) != cudaSuccess) {
         (void) cudaGetLastError();
         close_fetch_scratch();
-        return true;
+        return skipped("CUDA event or device bank allocation failed");
     }
     // Coalesce adjacent CPU spans only. Never register a gap or an IPC device address.
     std::vector<std::pair<uintptr_t, size_t>> ranges;
@@ -1038,13 +1047,14 @@ bool ExpertTier::mount_experts(std::string& err) {
         if (direct) keeper_pins_.push_back(ptr);
     }
     if (!direct) {
+        if (s_.shared_pages) basalt::log::warn(s_.area.c_str(), "Keeper private H2D: host registration unavailable; staged path disables WavePlan LFU");
         (void) cudaGetLastError();
         for (void* ptr : keeper_pins_) cudaHostUnregister(ptr);
         keeper_pins_.clear();
         if (cudaMallocHost(&keeper_stage_, 2 * bank) != cudaSuccess) {
             (void) cudaGetLastError();
             close_fetch_scratch();
-            return true;
+            return skipped("host staging allocation failed");
         }
     }
     if (cudaMemGetInfo(&avail, &total) != cudaSuccess || avail <= floor) {
@@ -1053,7 +1063,7 @@ bool ExpertTier::mount_experts(std::string& err) {
         for (void* ptr : keeper_pins_) cudaHostUnregister(ptr);
         keeper_pins_.clear();
         close_fetch_scratch();
-        return true;
+        return skipped("post-allocation memory query or reserve check failed");
     }
     fetch_scratch_banks_ = 2;
     fetch_scratch_bank_bytes_ = bank;
