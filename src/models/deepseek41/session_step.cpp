@@ -8,11 +8,11 @@ namespace basalt::models::deepseek41 {
 // prepare_row0; 1: the window's others) on the first Engram layer (`first`), whose rows are read soonest, or on the
 // others.
 void Session::engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first,
-                                const int32_t* prev) {
+                                const int32_t* prev, int only) {
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols();
     for (size_t k = 0; k < en.layers.size(); ++k) {
-        if ((k == efirst_) != first) continue;
+        if ((k == efirst_) != first || (only >= 0 && k != (size_t)only)) continue;
         ngram::PleReader::Ticket& t = eread_[k][(size_t) slot];
         finish_read(t);   // a failed window's read lands before its rows are asked for again
         engram_hash(en.hash, (int) k, tokens, n, pos, pos == 0 ? nullptr : prev, eids_.data());

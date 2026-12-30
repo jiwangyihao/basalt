@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_batch.cpp - Session batch windows: reserve, stage, take and draw, and the batch layer passes.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "issue_layers.hpp"
+
 namespace basalt::models::deepseek41 {
 
 // a decode window with tensor dumps runs in turn
@@ -63,6 +65,18 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) {
+    if (!split_) {
+        issue_later_layers(m_.pack().engram.layers, efirst_, v.n, [&](size_t k, int i) {
+            auto* s = static_cast<Session*>(v.ss[i]);
+            const auto& r = v.reqs[i];
+            const int from = s->batch_engram_from_, count = r.n_tokens - from;
+            if (count <= 0) return;
+            int32_t prev[8] = {};
+            const auto pos = r.pos + from;
+            s->engram_prev(pos, prev);
+            s->engram_issue_prev(s->hist_.data() + pos, count, pos, from, 1, false, prev, (int)k);
+        });
+    }
     batch_cells_.clear();
     for (int i = 0; i < v.n; ++i)
         batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
@@ -211,9 +225,10 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = std::min(kv_valid_, pos);
+    batch_engram_from_ = from;
     if (!m_.pack().engram.layers.empty() && from < T) {
         engram_issue(tokens + from, T - from, pos + from, from, 1, true);
-        engram_issue(tokens + from, T - from, pos + from, from, 1, false);
+        if (split_) engram_issue(tokens + from, T - from, pos + from, from, 1, false);
     }
     return true;
 }

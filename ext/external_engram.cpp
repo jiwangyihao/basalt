@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "external_engram.hpp"
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <sys/mman.h>
@@ -97,6 +99,16 @@ bool ExternalEngram::open(const std::string& path, const std::string& mode, std:
     struct stat st{};
     if (fstat(f.fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 32) {
         err = "missing or short Engram file: " + path; return false;
+    }
+    if(std::getenv("BASALT_ENGRAM_SPLIT")){
+        int pf=-1;char extra;unsigned char prefix[320];struct stat ps{};
+        auto v=std::getenv("BASALT_ENGRAM_PREFIX");
+        if(mode!="direct"||!v||sscanf(v,"%d%c",&pf,&extra)!=1||pf<3||fstat(pf,&ps)||ps.st_size!=4096||
+           fcntl(pf,F_GET_SEALS)!=15||(fcntl(pf,F_GETFL)&O_ACCMODE)!=O_RDONLY||pread(pf,prefix,320,0)!=320){
+            err="invalid sealed Engram prefix";return false;}
+        Cursor cur{prefix,320};size_=110595290720ULL;
+        if(!cur.parse(offset_,rows_,size_)||offset_!=320||rows_!=768022850){err="invalid split GGUF";return false;}
+        return true;
     }
     const uint64_t bytes = st.st_size;
     if (mode == "direct") {

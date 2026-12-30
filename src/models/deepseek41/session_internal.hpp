@@ -306,7 +306,7 @@ private:
     bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
-    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
+    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev, int only = -1);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
@@ -486,6 +486,7 @@ private:
     std::vector<std::array<ngram::PleReader::Ticket, 2>> eread_;
     std::vector<int32_t> eids_;
     std::vector<uint32_t> erows_;
+    int batch_engram_from_ = 0;
     size_t efirst_ = 0;
     // row 0 of the next window, made while the drafter runs (prepare_row0): its token, position and n-gram tokens
     bool row0_ = false;

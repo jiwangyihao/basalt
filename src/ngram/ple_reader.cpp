@@ -6,6 +6,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include "split_engram.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -182,6 +183,7 @@ struct Job {
     uint64_t offset = 0;   // aligned file offset of one page
     uint32_t ticket = 0;
     UseList uses;
+    std::vector<uint32_t> followers;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
 };
@@ -201,6 +203,8 @@ struct TicketState {
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
 struct PleReader::Impl {
     DirectFile file;
+    split_engram::View split;
+    uint64_t ram_hits=0,cold=0,invalid=0;
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
     uint64_t table_offset = 0;
@@ -211,6 +215,7 @@ struct PleReader::Impl {
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
+    std::unordered_map<uint64_t, Job*> queued_pages;  // mu held; deque end insertion preserves references
     std::deque<Job> queue;                // not yet submitted
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
@@ -249,10 +254,18 @@ struct PleReader::Impl {
     }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
 
+    void retire(const Job& j) {
+        auto decrement = [&](uint32_t id) {
+            auto it = tickets.find(id);
+            if (it != tickets.end() && it->second.pending) --it->second.pending;
+        };
+        decrement(j.ticket);
+        for (auto id : j.followers) decrement(id);
+    }
     void cancel_queued() {
+        queued_pages.clear();
         for (const Job& job : queue) {
-            auto it = tickets.find(job.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            retire(job);
         }
         queue.clear();
     }
@@ -271,6 +284,7 @@ struct PleReader::Impl {
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
+            if (!queue.front().keepalive) queued_pages.erase(queue.front().offset);
             inflight[s] = std::move(queue.front());
             queue.pop_front();
             sending.push_back(Sent{s, false, 0.0});
@@ -326,8 +340,7 @@ struct PleReader::Impl {
                 j.keepalive = false;
             } else {
                 j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                retire(j);
             }
             free_slots.push_back(x.slot);
         }
@@ -351,7 +364,7 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+        const uint64_t first = split.dir ? 0 : table_offset / PAGE, end = split.dir ? split.cs/PAGE : (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
         Job j;
         j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
         j.keepalive = true;
@@ -382,8 +395,7 @@ struct PleReader::Impl {
                     platform::os_error_text(c.os_error) + ")";
             cancel_queued();
             j.uses.clear();
-            auto it = tickets.find(j.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            retire(j);
             free_slots.push_back(s);
             return false;
         }
@@ -396,8 +408,7 @@ struct PleReader::Impl {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
                 j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                retire(j);
                 free_slots.push_back(s);
                 return false;
             }
@@ -407,8 +418,7 @@ struct PleReader::Impl {
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
             if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
         }
-        auto it = tickets.find(j.ticket);
-        if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+        retire(j);
         j.uses.clear();
         free_slots.push_back(s);
         return true;
@@ -497,8 +507,7 @@ struct PleReader::Impl {
                 for (uint32_t s = 0; s < max_inflight; ++s) {
                     Job& j = inflight[s];
                     if (!j.uses.empty()) {
-                        auto it = tickets.find(j.ticket);
-                        if (it != tickets.end()) it->second.pending = 0;
+                        retire(j);
                         j.uses.clear();
                     }
                     j.keepalive = false;
@@ -529,10 +538,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
+    if (!impl_->split.bind(path,n_rows,table_offset,row_bytes,err)) return false;
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
-    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
+    if (impl_->split.dir ? (!impl_->file.bypasses_cache() || fsize != impl_->split.cs) : (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes)) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -596,7 +606,7 @@ void PleReader::close() {
         {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
-            m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
+            m.queued_pages.clear(); m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
         }
         m.cv_work.notify_all();
         m.file.wake();
@@ -613,13 +623,15 @@ void PleReader::close() {
                 if (c[i].tag != DirectFile::WAKE_TAG) m.free_slots.push_back((uint32_t) c[i].tag);
         }
     }
+    if(m.split.dir && m.max_inflight) std::fprintf(stderr,"Engram gen=%llu hot=%llu cold=%llu invalid=%llu cache=%llu reads=%llu bytes=%llu wait_us=%.0f io_us=%.0f failed=%d\n",(unsigned long long)m.split.gen,(unsigned long long)m.ram_hits,(unsigned long long)m.cold,(unsigned long long)m.invalid,(unsigned long long)m.stats.cache_hits,(unsigned long long)m.stats.reads,(unsigned long long)m.stats.bytes,m.stats.wait_us,m.stats.read_us_sum,int(!m.error.empty()));
+    m.split.clear();m.ram_hits=m.cold=m.invalid=0;
     m.file.close();
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
-    m.queue.clear();
+    m.queued_pages.clear(); m.queue.clear();
     m.tickets.clear();
     m.delayed.clear();
     m.inflight.clear();
@@ -694,15 +706,27 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint8_t* dst = out_raw + i * rb;
         ++m.stats.requests;
         if (rows[i] >= m.n_rows) {
+            ++m.invalid;
             std::memset(dst, 0, rb);
             continue;
+        }
+        uint64_t at = m.table_offset + uint64_t(rows[i])*rb;
+        if(m.split.dir){
+            const uint32_t v=m.split.dir[rows[i]], slot=v&0x7fffffffU;
+            if(v>>31){
+                if(slot>=m.split.H){m.error="invalid hot slot";break;}
+                std::memcpy(dst,m.split.hot+uint64_t(slot)*rb,rb);++m.ram_hits;continue;
+            }
+            if(slot>=m.split.N-m.split.H){m.error="invalid cold slot";break;}
+            ++m.cold;
+            if(!m.split.original)at=uint64_t(slot/28)*PAGE+(slot%28)*144;
         }
         if (const uint8_t* hit = m.cache.find(rows[i])) {
             std::memcpy(dst, hit, rb);
             ++m.stats.cache_hits;
             continue;
         }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+
         const uint64_t first = at / PAGE * PAGE;
         miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
     }
@@ -775,7 +799,17 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         } else {
             for (size_t p = p0; p < p1; ++p) {
                 const uint32_t a = start[order[p]], b = start[order[p] + 1];
+                const auto page = parts[a].page;
+                auto [it, fresh] = m.queued_pages.try_emplace(page, nullptr);
+                if (!fresh) {
+                    Job& prior = *it->second;
+                    prior.followers.push_back(id);
+                    for (uint32_t i = a; i < b; ++i) prior.uses.push_back(parts[i].use);
+                    ++m.stats.dedup_rows;
+                    continue;
+                }
                 Job& j = m.queue.emplace_back();
+                it->second = &j;
                 j.ticket = id;
                 j.offset = parts[a].page;
                 j.uses.reserve(b - a);
@@ -883,6 +917,7 @@ ReaderStats PleReader::snapshot() const {
 void PleReader::reset_stats() {
     Impl& m = *impl_;
     std::lock_guard<std::mutex> lk(m.mu);          // the worker may be counting a keep-alive read
+    m.ram_hits=m.cold=m.invalid=0;
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
