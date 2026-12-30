@@ -791,13 +791,15 @@ ExpertTier::WavePlan ExpertTier::plan_rows(int layer, const Lookup& lk, const in
     WavePlan p{};
     p.layer = layer;
     if (keeper_stage_ || mounted_.empty() || !fetch_scratch_ || fetch_scratch_banks_ != 2) return p;
+    if (wave_failed_ || fetch_scratch_used_) { wave_failed_ = true; return p; }
     p.epoch = ++next_epoch_;
     p.first = fetch_scratch_bank_;
     p.count = lk.k;
     int misses = 0;
     for (int i = 0; i < lk.k; ++i) if (lk.host[i] && !lk.dropped[i]) ++misses;
     const int regime = policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
-    p.quota = policy::adaptive_bus_count(misses, 0, bus_share_[regime].load(std::memory_order_relaxed));
+    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    p.quota = policy::adaptive_bus_count(misses, 0, share);
     KeeperWaves pack{size_t(fetch_scratch_bank_bytes_), p.quota};
     int order[kMaxK], eligible = 0;
     for (int i = 0; i < lk.k; ++i) {
@@ -817,6 +819,44 @@ ExpertTier::WavePlan ExpertTier::plan_rows(int layer, const Lookup& lk, const in
         const auto rhs = uint64_t(y.row_end - y.row_begin) * x.bytes;
         return lhs == rhs ? a < b : lhs > rhs;
     });
+    if (!cache_tried_ && eligible) open_wave_cache();
+    if (cache_buf_) {
+        // Shadow the original split for telemetry only. Reserve every hit before admission.
+        KeeperWaves shadow{pack.capacity, p.quota};
+        int remaining = 0, hits = 0;
+        cache_plan_epoch_ = p.epoch;
+        for (int j = 0; j < eligible; ++j) {
+            const int i = order[j];
+            auto& e = p.items[i];
+            size_t ignored = 0;
+            const bool bus = shadow.add(e.bytes, ignored);
+            cache_seen_bytes_ += e.bytes;
+            if (e.unique_id < 0 || e.unique_id >= n_expert_ || e.bytes > cache_stride_) {
+                wave_failed_ = true; return p;
+            }
+            const int key = layer * n_expert_ + e.unique_id;
+            wave_slot_[i] = cache_policy_.touch(key, p.epoch);
+            if (wave_slot_[i] < 0) { order[remaining++] = i; continue; }
+            ++hits;
+            cache_hit_bytes_ += e.bytes;
+            (bus ? bus_hit_bytes_ : cpu_hit_bytes_) += e.bytes;
+            // A cached read participates in W0 fencing, but occupies no scratch bytes.
+            e.bank = p.first;
+            e.owner = WavePlan::W0;
+        }
+        eligible = remaining;
+        p.sent = hits;
+        p.quota = policy::adaptive_bus_count(misses - hits, 0, share);
+        pack.quota = p.quota;
+    }
+    // Only compensate a persistent exposed CPU tail. The original busy feedback
+    // still sees every actual transfer. Never raise a narrow or saturated split.
+    const int original = p.quota;
+    if (boost_cap_ && !timers_failed_ && layer >= 0 && layer < 40 && start[lk.k] > 8 * 6 &&
+        eligible >= 6 && eligible > original + 1 && balance_[layer].boost) {
+        ++boost_windows_;
+        if ((original + 1) * 100 <= eligible * boost_cap_) pack.quota = ++p.quota;
+    }
     for (int j = 0; j < eligible && pack.sent < p.quota; ++j) {
         auto& e = p.items[order[j]];
         if (!pack.add(e.bytes, e.offset)) continue;
@@ -824,8 +864,9 @@ ExpertTier::WavePlan ExpertTier::plan_rows(int layer, const Lookup& lk, const in
         e.owner = pack.wave ? WavePlan::W1 : WavePlan::W0;
         p.dma[pack.wave] += e.bytes;
     }
-    p.sent = pack.sent;
-    p.waves = pack.sent ? 1 + pack.wave : 0;
+    if (pack.sent > original) ++boost_sent_;
+    p.sent += pack.sent;
+    p.waves = p.sent ? 1 + pack.wave : 0;
     return p;
 }
 
@@ -836,6 +877,7 @@ int ExpertTier::submit_rows(const WavePlan& p, Lookup& lk, const int* start) {
     submitted_ = p.epoch;
     fetch_active_.store(false, std::memory_order_relaxed);
     if (!p.sent) return 0;
+    if (cache_buf_) return submit_cached(p, lk);
     next_wave_ = 0;
     fetch_scratch_used_ = true;
     for (int w = 0; w < p.waves; ++w) {
@@ -863,6 +905,50 @@ int ExpertTier::submit_rows(const WavePlan& p, Lookup& lk, const int* start) {
     return p.sent;
 }
 
+int ExpertTier::submit_cached(const WavePlan& p, Lookup& lk) {
+    if (cache_plan_epoch_ != p.epoch) return -1;
+    next_wave_ = 0;
+    fetch_scratch_used_ = true;
+    for (int w = 0; w < p.waves; ++w) {
+        const int bank = p.first ^ w;
+        if (fetch_scratch_released_[bank] &&
+            cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0) != cudaSuccess) return -1;
+        fetch_scratch_released_[bank] = false;
+        bank_epoch_[bank] = p.epoch;
+        for (int i = 0; i < lk.k; ++i) {
+            const auto& e = p.items[i];
+            if (e.bank != bank) continue;
+            auto* dst = fetch_scratch_ + bank * fetch_scratch_bank_bytes_ + e.offset;
+            bool hit = false;
+            {
+                int& id = wave_slot_[i];
+                hit = id >= 0;
+                if (!hit) id = cache_policy_.admit(p.layer*n_expert_ + e.unique_id, p.epoch);
+                if (id >= 0) {
+                    const auto& slot = cache_slots_[id];
+                    if (slot.recorded && cudaStreamWaitEvent(fetch_stream_, slot.done, 0) != cudaSuccess) return -1;
+                    dst = cache_buf_ + size_t(id)*cache_stride_;
+                }
+                if (e.bytes > cache_stride_) return -1;
+            }
+            if (!hit && cudaMemcpyAsync(dst, lk.host[i], e.bytes, cudaMemcpyHostToDevice, fetch_stream_) != cudaSuccess) return -1;
+            lk.dev[i] = dst;
+            lk.host[i] = nullptr;
+            lk.fetched[i] = true;
+            if (hit) ++hits_; else ++fetched_;
+            --cpu_;
+        }
+        if (cudaEventRecord(ready_[bank], fetch_stream_) != cudaSuccess) return -1;
+    }
+    if (p.dma[0] || p.dma[1]) {
+        if (cudaEventRecord(fetch_ev_, fetch_stream_) != cudaSuccess) return -1;
+        fetch_main_ = true;
+        fetch_peer_ = nullptr;
+        fetch_active_.store(true, std::memory_order_release);
+    }
+    return p.sent;
+}
+
 bool ExpertTier::wave_fence(cudaStream_t main, const WavePlan& p, int w, bool consumed) {
     if (wave_failed_ || !fetch_scratch_used_ || p.epoch != submitted_ || w != next_wave_ ||
         w >= p.waves || consumed != waiting_) return false;
@@ -871,6 +957,14 @@ bool ExpertTier::wave_fence(cudaStream_t main, const WavePlan& p, int w, bool co
     const auto rc = consumed ? cudaEventRecord(fetch_done_ev_[bank], main)
                              : cudaStreamWaitEvent(main, ready_[bank], 0);
     if (rc != cudaSuccess) return false;
+    if (consumed && cache_buf_) {
+        for (int i = 0; i < p.count; ++i) {
+            if (p.items[i].bank != bank || wave_slot_[i] < 0) continue;
+            auto& slot = cache_slots_[wave_slot_[i]];
+            if (cudaEventRecord(slot.done, main) != cudaSuccess) return false;
+            slot.recorded = true;
+        }
+    }
     waiting_ = !consumed;
     if (consumed) {
         fetch_scratch_released_[bank] = true;

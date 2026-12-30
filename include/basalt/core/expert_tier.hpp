@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "basalt/core/keeper_lfu.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
@@ -415,6 +416,8 @@ public:
     int submit_rows(const WavePlan& p, Lookup& lk, const int* start);
     bool wave_fence(cudaStream_t main, const WavePlan& p, int w, bool consumed);
     void abort_waves(cudaStream_t main);
+    void timing_mark(cudaStream_t stream, int kind, bool end, int layer = -1);
+    void timing_join(uint64_t ns) { join_ns_ += ns; ++join_calls_; }
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
@@ -842,6 +845,43 @@ private:
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
+    struct Balance {
+        float word_ms = 0;
+        unsigned samples = 0;
+        bool boost = false;
+        void observe(float ms) {
+            word_ms += 0.25f * (std::min(ms, 1.0f) - word_ms);
+            if (++samples >= 4) {
+                if (word_ms > 0.18f) boost = true;
+                if (word_ms < 0.08f) boost = false;
+            }
+        }
+    };
+    Balance balance_[40]{};
+    int boost_cap_ = 0;
+    uint64_t boost_windows_ = 0, boost_sent_ = 0;
+    struct WaitTimer {
+        int layer = -1;
+        cudaEvent_t begin = nullptr, end = nullptr;
+        bool pending = false, started = false;
+    };
+    static constexpr int kTimerRing = 32;
+    WaitTimer timers_[2][kTimerRing]{};
+    uint64_t join_ns_ = 0, join_calls_ = 0, attempted_[2]{}, sampled_[2]{};
+    double wait_ms_[2]{};
+    bool timers_open_ = false, timers_failed_ = false;
+    void finish_timers();
+    bool cache_tried_ = false;
+    KeeperLfu cache_policy_;
+    uint64_t bus_hit_bytes_ = 0, cpu_hit_bytes_ = 0, cache_plan_epoch_ = 0;
+    uint8_t* cache_buf_ = nullptr;
+    size_t cache_stride_ = 0;
+    uint64_t cache_hit_bytes_ = 0, cache_seen_bytes_ = 0;
+    struct CacheSlot { cudaEvent_t done = nullptr; bool recorded = false; };
+    std::vector<CacheSlot> cache_slots_;
+    int wave_slot_[kMaxK];
+    void open_wave_cache();
+    int submit_cached(const WavePlan& p, Lookup& lk);
     bool wave_failed_ = false;
     uint64_t next_epoch_ = 0, submitted_ = 0, bank_epoch_[2]{};
     int next_wave_ = 0;
