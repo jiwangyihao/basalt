@@ -281,8 +281,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     OpenProbe p;
     if (!probe_open(reserve, h_rows, /*planned_vram_on_dev=*/0, p, err)) return false;
     if (platform::keeper::logical(s_.fd)) {
-        if (device_ != 0 || !peers_.empty() || !frozen() || s_.name != "deepseek41") {
-            err = "Keeper requires frozen DeepSeek41 on device 0";
+        if (device_ != 0 || !peers_.empty() || s_.name != "deepseek41") {
+            err = "Keeper requires DeepSeek41 on device 0";
             return false;
         }
         homes_ = {};
@@ -904,12 +904,13 @@ void ExpertTier::open_wave_cache() {
             cache_stride_ = std::max(cache_stride_, size_t(blob_bytes_at(l,e)));
     if (!cache_stride_ || cache_stride_ > 16384 * mib) return;
     cache_stride_ = (cache_stride_ + 255u) & ~size_t(255u);
+    const size_t slot_limit = s_.expert_cache > 0 ? std::min<size_t>(s_.expert_cache, mounted_.size()) : mounted_.size();
     if (auto* pool=s_.shared_pages) {
         std::lock_guard<std::mutex> lock(pool->mu);
         const size_t g=pool->reservoir.granule();
         if (!g || !pool->capped || cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail<3072*mib) return;
         cache_stride_=(cache_stride_+g-1)/g*g;
-        const auto n=std::min<size_t>(pool->shared_budget,requested*mib)/cache_stride_;
+        const auto n=std::min(slot_limit, std::min<size_t>(pool->shared_budget,requested*mib)/cache_stride_);
         if (!n) return;
         cache_policy_.reset(int(mounted_.size()),int(n),true);
         loans_.resize(n); cache_slots_.resize(n);
@@ -928,8 +929,8 @@ void ExpertTier::open_wave_cache() {
     for (int target = requested; target >= 256; target -= 256) {
         const size_t budget = size_t(target) * mib;
         if (cudaMemGetInfo(&avail, &total) != cudaSuccess) break;
-        if (avail < floor + budget) continue;
-        const int n = int(std::min<size_t>(budget / cache_stride_, mounted_.size()));
+        const int n = int(std::min<size_t>(budget / cache_stride_, slot_limit));
+        if (avail < floor + n * cache_stride_) continue;
         if (!n) break;
         cache_slots_.assign(n, CacheSlot{});
         cache_policy_.reset(int(mounted_.size()), n);

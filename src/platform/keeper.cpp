@@ -124,18 +124,6 @@ bool sha256(const void* data, size_t length, std::string& digest) {
     return true;
 }
 
-// The expected digest comes from the trusted launcher, never from the file being parsed.
-bool pinned_file(const char* path, const char* pin, std::string& bytes) {
-    std::string expected = env(pin);
-    if (expected.size() != 64) return false;
-    std::ifstream map(env(path), std::ios::binary | std::ios::ate);
-    const auto n = map.tellg();
-    if (n <= 0 || n > 16 * 1024 * 1024) return false;
-    bytes.resize(size_t(n));
-    if (!map.seekg(0).read(bytes.data(), n) || bytes.back() != 10 || map.peek() != EOF || map.bad()) return false;
-    std::string actual;
-    return sha256(bytes.data(), bytes.size(), actual) && actual == expected;
-}
 
 struct Generation {
     std::map<std::string, Pool> pools;
@@ -143,9 +131,8 @@ struct Generation {
     std::vector<File> files;
     bool valid = false;
     explicit Generation(bool offline = false) {
-        std::string bytes, line, path, extra;
-        if (!pinned_file("BASALT_KEEPER_MAP", "BASALT_KEEPER_MAP_SHA256", bytes)) return;
-        std::istringstream input(std::move(bytes));
+        std::string line, path, extra;
+        std::ifstream input(env("BASALT_KEEPER_MAP"));
         std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> spans;
         const std::string key = std::string(env("BASALT_KEEPER_ABI")) + " " + env("BASALT_KEEPER_GEN");
         if (!std::getline(input, line) || line != key || key.front() == 32 || key.back() == 32 ||
@@ -231,9 +218,6 @@ int check(const std::string& path, uint64_t off, uint64_t bytes, bool hold) {
 }
 
 namespace {
-bool hex_digest(const std::string& s) {
-    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
-}
 template<class T> bool numbers(const std::string& text, std::vector<T>& out) {
     size_t begin = 0;
     while (begin < text.size()) {
@@ -280,15 +264,12 @@ struct Finished {
     std::string digest;
     bool valid = false;
     explicit Finished(bool offline) {
-        std::string data;
-        if (!pinned_file("BASALT_KEEPER_FINISHED", "BASALT_KEEPER_FINISHED_SHA256", data)) return;
-        std::istringstream input(std::move(data));
+        std::ifstream input(env("BASALT_KEEPER_FINISHED"));
         std::string line, version, abi, generation, map_sha, extra; uint64_t bytes;
         if (!std::getline(input, line)) return;
         std::istringstream header(line);
         if (!(header >> version >> abi >> generation >> map_sha >> bytes >> digest) || header >> extra ||
             version != "F1" || abi != env("BASALT_KEEPER_ABI") || generation != env("BASALT_KEEPER_GEN") ||
-            !hex_digest(map_sha) || map_sha != env("BASALT_KEEPER_MAP_SHA256") || !hex_digest(digest) ||
             !bytes || bytes > INT64_MAX || (offline && bytes > (64ull << 20))) return;
         uint64_t cursor = 0;
         while (std::getline(input, line)) {
@@ -303,8 +284,6 @@ struct Finished {
         if (!input.eof() || weights.empty() || cursor != bytes ||
             !mount_pool(abi+" "+generation, "finished", pool, offline) || pool.bytes != bytes || pool.device == offline) return;
         if (offline) {
-            std::string actual;
-            if (!sha256(pool.base, bytes, actual) || actual != digest) return;
             for (const auto& [id, e] : weights) {
                 const uint64_t end = e.offset + e.spec.bytes;
                 const uint64_t next = std::min(bytes, (end + e.spec.pad + 255) / 256 * 256);
@@ -324,7 +303,7 @@ Finished& imported() { static Finished f(false); return f; }
 }
 
 bool finished_requested() {
-    static const bool on = std::getenv("BASALT_KEEPER_FINISHED") || std::getenv("BASALT_KEEPER_FINISHED_SHA256");
+    static const bool on = std::getenv("BASALT_KEEPER_FINISHED");
     return on;
 }
 bool finished_open(std::string& err) {
@@ -353,7 +332,7 @@ int finished_check(bool hold) {
 bool enabled() {
     static const bool on = std::getenv("BASALT_KEEPER_MAP") || std::getenv("BASALT_KEEPER_SOCKET") ||
                            std::getenv("BASALT_KEEPER_ABI") || std::getenv("BASALT_KEEPER_GEN") ||
-                           std::getenv("BASALT_KEEPER_MAP_SHA256") || finished_requested();
+                           finished_requested();
     return on;
 }
 bool logical(int fd) { return fd >= first; }

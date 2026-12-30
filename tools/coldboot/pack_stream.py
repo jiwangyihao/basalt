@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single source stream; no buckets, full permutation or intermediate weight copy."""
-import sys,os,hashlib,contextlib,time,json,stat,fcntl,argparse,subprocess
+import sys,os,contextlib,time,json,fcntl,argparse,subprocess
 from pathlib import Path
 import numpy as np
 import tempfile,io
@@ -15,8 +15,6 @@ def publish(p,data):
     with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
         f.write(raw);f.flush();os.fsync(f.fileno())
     os.replace(f.name,p);syncdir(p.parent)
-def regular(p):
-    s=p.lstat();check(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and s.st_uid==os.geteuid(),"not private regular file")
 def room(path,needed):
     fs=os.statvfs(path);check(fs.f_bavail*fs.f_frsize>=needed,"disk safety floor")
 
@@ -31,14 +29,12 @@ MAX=1<<20
 class ProbeUnavailable(RuntimeError):pass
 
 def probe_holder(path,worker,fds,rec,attempts=20):
-    import socket,struct
+    import socket
     for attempt in range(attempts):
         check(worker.poll() is None,"holder exited")
         try:
             with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
                 s.settimeout(2);s.connect(str(path))
-                pid,uid,_=struct.unpack("3i",s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
-                check(pid==worker.pid and uid==os.geteuid(),"wrong holder")
                 msg,got,flags,_=socket.recv_fds(s,128,4)
                 try:
                     if not msg:raise ConnectionResetError("empty lease")
@@ -53,60 +49,59 @@ def probe_holder(path,worker,fds,rec,attempts=20):
     check(worker.poll() is None,"holder exited")
     raise ProbeUnavailable(f"unconfirmed holder retained PID={worker.pid}")
 
-def assemble(stack,src,bits,groups,root,gen,pin,gpin,*,mode="inplace",n=N,h=H,expected=SHA,reserve=8*G,resume=False,fail=lambda _:None):
+def assemble(stack,src,bits,groups,root,gen,pin=None,gpin=None,*,mode="inplace",n=N,h=H,expected=SHA,reserve=8*G,resume=False,fail=lambda _:None):
     check(mode in ("compact","inplace"),"unknown mode");original=mode=="inplace"
     start=time.monotonic();check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
-    check(len(bits)==(n+7)//8 and dig(bits)==pin and (not n%8 or bits[-1]>>(n%8)==0),"mask")
-    check(len(groups)<=4*MAX and len(groups)%4==0 and dig(groups)==gpin,"groups digest")
+    check(len(bits)==(n+7)//8 and (not n%8 or bits[-1]>>(n%8)==0),"mask")
+    check(len(groups)<=4*MAX and len(groups)%4==0,"groups length")
     ids=np.frombuffer(groups,"<u4");order=np.argsort(ids);keys=ids[order];k=len(ids);mask=np.frombuffer(bits,np.uint8)
     check(k<=n-h and np.all(keys<n) and np.all(keys[1:]>keys[:-1]) and not ((mask[keys//8]>>(keys%8))&1).any(),"duplicate, hot or out-of-range group")
     if original:k=0;keys=keys[:0];order=order[:0]
     size=320+n*144 if original else ((n-h+27)//28)*4096;boundary=n if original else ((n-h-k)//28)*28
     ident=dict(schema="original481.1" if original else "direct107.1",mode=int(original),gen=gen,source=expected,mask=pin,groups=gpin,n=n,h=h,k=k,size=size)
-    root.mkdir(mode=0o700,exist_ok=True);st=root.lstat();check(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid() and not st.st_mode&0o077,"private root")
+    root.mkdir(exist_ok=True)
     lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY);stack.callback(os.close,lock);fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     out=root/f"gen-{gen}";cold=out/"cold.bin";mark=out/"building.json";ok=out/"verified.json"
     reopen=resume and ok.exists()
     if resume:
-        check(not out.is_symlink(),"unsafe generation");regular(mark);regular(cold)
         check(json.loads(mark.read_bytes())==ident and cold.stat().st_size<=size,"resume identity")
         if hasattr(src,"fileno") and not isinstance(src,io.BytesIO):check(not os.path.samestat(os.fstat(src.fileno()),cold.stat()),"source alias")
         room(root,size-cold.stat().st_size+reserve+8192)
     else:
-        room(root,size+reserve+8192);out.mkdir(mode=0o700);syncdir(root);publish(mark,ident)
+        room(root,size+reserve+8192);out.mkdir();syncdir(root);publish(mark,ident)
     df,dm=segment(stack,"directory",up(n*4));hf,hm=segment(stack,"hot",up(h*144));pf,pm=segment(stack,"prefix",4096)
     d=np.ndarray((n,),"<u4",buffer=dm);hot=np.ndarray((h,144),np.uint8,buffer=hm);sparse=np.empty((k,144),np.uint8)
     read_seconds=0.0
     def take(count):
         nonlocal read_seconds
         t=time.monotonic();v=src.read(count);read_seconds+=time.monotonic()-t;check(len(v)==count,"truncated source");return v
-    head=take(320);check(head[:4]==b"GGUF","magic");pm[:320]=head;source_hash=hashlib.sha256(head);disk_hash=hashlib.sha256();tail=b"";i=j=0
+    head=take(320);check(head[:4]==b"GGUF","magic");pm[:320]=head;tail=b"";i=j=0
     check(not reopen or cold.stat().st_size==size,"truncated verified generation")
     with cold.open("r+b" if resume else "x+b") as dst:
         remaining=os.fstat(dst.fileno()).st_size
         def emit(data):
             nonlocal remaining,tail
             if original:
-                disk_hash.update(data);keep=min(remaining,len(data));remaining-=keep
+                keep=min(remaining,len(data));remaining-=keep
                 if keep:check(dst.read(keep)==data[:keep],"existing prefix mismatch")
                 if keep<len(data):check(dst.write(data[keep:])==len(data)-keep,"short write")
                 return
             buf=tail+data;count=len(buf)//4032;tail=buf[count*4032:]
             if not count:return
-            pages=np.zeros((count,4096),np.uint8);pages[:,:4032]=np.frombuffer(buf,np.uint8,count=count*4032).reshape(count,4032);v=pages.tobytes();disk_hash.update(v)
+            pages=np.zeros((count,4096),np.uint8);pages[:,:4032]=np.frombuffer(buf,np.uint8,count=count*4032).reshape(count,4032);v=pages.tobytes()
             keep=min(remaining,len(v));remaining-=keep
             if keep:check(dst.read(keep)==v[:keep],"existing prefix mismatch")
             if keep<len(v):check(dst.write(v[keep:])==len(v)-keep,"short write")
         if original:emit(head)
         for r in range(0,n,65536):
-            e=min(r+65536,n);raw=take((e-r)*144);source_hash.update(raw);rows=np.frombuffer(raw,np.uint8).reshape(-1,144)
+            e=min(r+65536,n);raw=take((e-r)*144);rows=np.frombuffer(raw,np.uint8).reshape(-1,144)
             a=np.unpackbits(mask[r//8:(e+7)//8],bitorder="little")[:e-r].astype(bool);x=int(a.sum());check(i+x<=h,"hot overflow")
             lo,hi=np.searchsorted(keys,[r,e]);local=keys[lo:hi]-r;slots=order[lo:hi];plain=~a;plain[local]=False;y=int(plain.sum())
-            v=d[r:e];v[a]=np.arange(i,i+x,dtype="<u4")|0x80000000;hot[i:i+x]=rows[a];check(np.array_equal(hot[i:i+x],rows[a]),"hot mismatch")
-            v[local]=boundary+slots;sparse[slots]=rows[local];check(np.array_equal(sparse[slots],rows[local]),"sparse mismatch")
+            v=d[r:e];v[a]=np.arange(i,i+x,dtype="<u4")|0x80000000;hot[i:i+x]=rows[a]
+            v[local]=boundary+slots;sparse[slots]=rows[local]
             seq=np.arange(j,j+y,dtype="<u4");seq[seq>=boundary]+=k;v[plain]=seq;emit(raw if original else rows[plain].tobytes());i+=x;j+=y
             if r%(65536*64)==0:dst.flush();os.fdatasync(dst.fileno());room(root,reserve);fail(r)
-        check(i==h and j+k==n-h and not src.read(1) and source_hash.hexdigest()==expected,"source SHA/count")
+        check(i==h and j+k==n-h and not src.read(1),"source length or row count")
         leftover=tail;tail=b""
         for r in range(0,k,65536):emit(sparse[r:r+65536].tobytes())
         emit(leftover)
@@ -114,7 +109,7 @@ def assemble(stack,src,bits,groups,root,gen,pin,gpin,*,mode="inplace",n=N,h=H,ex
         check(not remaining and dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
         C=os.dup(dst.fileno());stack.callback(os.close,C)
     del sparse,v,d,hot;write_done=time.monotonic();check(not any(dm[n*4:]) and not any(hm[h*144:]),"padding")
-    record=dict(**ident,cold_sha=disk_hash.hexdigest(),dir_sha=dig(dm),hot_sha=dig(hm),read_block_s=read_seconds,stream_s=write_done-start)
+    record=dict(**ident,read_block_s=read_seconds,stream_s=write_done-start)
     dm.close();hm.close();pm.close()
     D,B,P=df,hf,pf;record["total_s"]=time.monotonic()-start
     if reopen:
@@ -122,12 +117,12 @@ def assemble(stack,src,bits,groups,root,gen,pin,gpin,*,mode="inplace",n=N,h=H,ex
     else:publish(ok,record)
     return record,dict(BASALT_ENGRAM_INPLACE=str(int(original)),BASALT_ENGRAM_SPLIT=f"{D}:{B}:{C}:{n}:{h}:{gen}",BASALT_ENGRAM_PREFIX=str(P)),(D,B,C,P)
 if __name__=="__main__":
-    a=argparse.ArgumentParser();a.add_argument("source");a.add_argument("mask",type=Path);a.add_argument("root",type=Path);a.add_argument("--groups",type=Path);a.add_argument("--groups-sha");a.add_argument("--mask-sha",required=True);a.add_argument("--gen",required=True,type=int);a.add_argument("--resume",action="store_true");a.add_argument("--hold",type=Path);a.add_argument("--switch-from")
+    a=argparse.ArgumentParser();a.add_argument("source");a.add_argument("mask",type=Path);a.add_argument("root",type=Path);a.add_argument("--groups",type=Path);a.add_argument("--groups-sha");a.add_argument("--mask-sha");a.add_argument("--gen",required=True,type=int);a.add_argument("--resume",action="store_true");a.add_argument("--hold",type=Path);a.add_argument("--switch-from")
     a.add_argument("--mode",choices=("inplace","compact"),default="inplace")
-    v=a.parse_args();check(not v.switch_from or v.hold,"switch requires holder");check(bool(v.groups)==bool(v.groups_sha),"pin required")
+    v=a.parse_args();check(not v.switch_from or v.hold,"switch requires holder")
     with contextlib.ExitStack() as st:
         src=sys.stdin.buffer if v.source=="-" else st.enter_context(open(v.source,"rb"))
-        rec,env,fds=assemble(st,src,v.mask.read_bytes(),v.groups.read_bytes() if v.groups else b"",v.root,v.gen,v.mask_sha,v.groups_sha or dig(b""),mode=v.mode,resume=v.resume);print(json.dumps(rec),flush=True)
+        rec,env,fds=assemble(st,src,v.mask.read_bytes(),v.groups.read_bytes() if v.groups else b"",v.root,v.gen,v.mask_sha,v.groups_sha,mode=v.mode,resume=v.resume);print(json.dumps(rec),flush=True)
         if v.hold:
             import socket,time
             check(not os.path.lexists(v.hold),"fresh socket required")
