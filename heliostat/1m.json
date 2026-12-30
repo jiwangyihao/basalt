@@ -1,6 +1,5 @@
 {
   "model": "DeepSeek-V4.1-Flash-1214-STQ-3Tier-ZeroSpill",
-  "engine_tree": "5f27b64cc05bcffb7b4428bacb2127e979cbfe53",
   "target": "sm_120",
   "flags": [
     "--max-running",
@@ -9,39 +8,60 @@
     "1048576",
     "--kv-pool",
     "4194304",
-    "--vram-reserve-mib",
-    "512",
-    "--prompt-cache",
-    "32",
-    "--checkpoint-pool-mib",
-    "2048",
+    "--vision",
+    "dynamic",
+    "--ple-io",
+    "direct",
     "--ple-row-cache",
-    "131072"
+    "1048576",
+    "--pool-workers",
+    "24",
+    "--spec",
+    "8",
+    "--draft-experts",
+    "32"
   ],
   "external_files": [
     "--ple-file",
-    "--proj-edit"
+    "--proj-edit",
+    "--expert-profile"
   ],
   "experts": [
     {
+      "bits": 3.25,
+      "count": 4342
+    },
+    {
       "bits": 2.75,
-      "count": 768
-    },
-    {
-      "bits": 2.25,
-      "count": 8274
-    },
-    {
-      "bits": 1.75,
-      "count": 6318
+      "count": 11018
     }
   ],
   "env": {
     "BASALT_SHARED_POOL_MIB": "6144",
-    "BASALT_WAVE_CACHE_MIB": "6144"
+    "BASALT_WAVE_CACHE_MIB": "6144",
+    "PROMOTE_TABLE": "data/experts.tsv",
+    "HOT_EXTRA": "data/hot48"
   },
   "notes": [
-    "KV and wave cache share one 6144 MiB pool.",
-    "Keep 1–2 GiB available after peak long prefill and decode for idle-only microbenchmarks, separate from workspace and the shared pool. Yield benchmarks under load; never stop inference."
-  ]
+    "Use this profile as the sole M23 production baseline. Supply all external_files as flag/path pairs, including projection editing. Resolve env paths from the deployment root.",
+    "Hot48 requires an active Hot40 split and part0 through part3 in HOT_EXTRA. PROMOTE_TABLE contains expert index, CPU offset and length in bytes.",
+    "KV and wave cache share one 6144 MiB pool. Budget 1.5–2.0 GiB separately after peak prefill and decode, excluding workspace and shared pool. Only benchmarks yield under load."
+  ],
+  "profile": "M23 canonical production configuration",
+  "layout": {
+    "base_gpu_gib": 60,
+    "promoted_experts": 881,
+    "promoted_bytes": 10549722624,
+    "engram": "Hot48",
+    "base": "Hot40",
+    "extra_parts": 4
+  },
+  "microbenchmark": {
+    "post_peak_free_mib": [
+      1536,
+      2048
+    ],
+    "idle_only": true,
+    "yield_to_inference": true
+  }
 }
