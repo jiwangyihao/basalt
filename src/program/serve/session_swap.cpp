@@ -103,7 +103,7 @@ void SessionRuntime::sched_note() {
     std::fflush(stdout);
 }
 
-// Only idle slots may be reclaimed; a stalled active set is an invariant failure.
+// A timeout is diagnostic only. A stable mapping deficit is independent evidence.
 namespace {
 constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
 }
@@ -168,6 +168,7 @@ bool SessionRuntime::next_batch_window() {
     if (newest < 0) newest = newest_swapped;
     if (ready || newest < 0) swapped_room_since_ = Clock::time_point{};
     if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
+        swapped_room_since_ = Clock::time_point{};
         const Clock::time_point now = Clock::now();
         if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
             room_beat_ = now;
@@ -182,19 +183,34 @@ bool SessionRuntime::next_batch_window() {
         return true;
     }
     if (ready == 0 && newest >= 0) {
-        const auto now = Clock::now();
-        if (swapped_room_since_ == Clock::time_point{}) {
-            swapped_room_since_ = now;
-            // pool_back already tried pool_idle. Release dormant partial reads once.
-            const bool released = release_partials(newest);
-            basalt::log::warn("basalt serve", "KV_STALL active=%zu ready=0 partial_release=%d; retry without eviction",
-                              order.size(), int(released));
-        }
         sched_note();
-        if (now - swapped_room_since_ < kSwappedRoomGrace) return true;
-        emit_err("KV_INVARIANT: no runnable active slot after idle reclaim (slot=%d pos=%lld); no eviction",
-                 newest, (long long) bs[(size_t) newest].p);
-        return false;
+        if (release_partials(newest)) {
+            swapped_room_since_ = Clock::time_point{};
+            return true;
+        }
+        for (int b : order) {
+            const auto& sl = bs[(size_t)b];
+            if (!sl.active || sl.swapped || sl.stop || o.kv_floor <= 0 || sl.kv_promised <= 0) continue;
+            const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t)b]->max_window(), o.max_context);
+            const int64_t committed = std::min<int64_t>(want, sl.kv_promised);
+            const auto missing = sessions_[(size_t)b]->kv_stall_probe(committed);
+            if (missing < 0 || disk.writing_here()) {
+                swapped_room_since_ = Clock::time_point{};
+                return true;
+            }
+            if (missing > 0) {
+                emit_err("KV_INVARIANT: slot=%d committed=%lld missing_bytes=%lld; no eviction",
+                         b, (long long) committed, (long long) missing);
+                return false;
+            }
+        }
+        const auto now = Clock::now();
+        if (swapped_room_since_ == Clock::time_point{}) swapped_room_since_ = now;
+        if (now - swapped_room_since_ >= kSwappedRoomGrace) {
+            basalt::log::warn("basalt serve", "KV_STALL active=%zu ready=0; retry without eviction", order.size());
+            swapped_room_since_ = now;
+        }
+        return true;
     }
     const bool ok = batch_round();
     sched_note();

@@ -214,6 +214,7 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
+            sl.kv_promised = runtime_.o.kv_floor > 0 && room_admitted_ ? runtime_.admit_backed : 0;
             sl.trace_request = trace_request;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);

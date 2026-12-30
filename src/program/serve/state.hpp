@@ -549,6 +549,7 @@ public:
     std::string line{};
     // ---- the slots: the slots of the batch windows
     struct BSlot {
+        int64_t kv_promised = 0;
         evidence::Request trace_request;
         bool active = false, stop = false;
         double resume_said = -1;       ///< the busy clock when a failed resume was last logged (once a second)

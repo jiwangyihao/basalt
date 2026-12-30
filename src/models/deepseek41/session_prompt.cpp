@@ -269,6 +269,21 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 }
 
 // ---- the KV pool (model/adapter.hpp): each card's compressed caches back from that card's pool (DsModel::kv_pool)
+int64_t Session::kv_stall_probe(int64_t positions) {
+    auto& pool = m_.kv_pool(0);
+    if (!pool.capped || nc_ != 1) return 0;
+    std::unique_lock<std::mutex> admission(pool.admission, std::try_to_lock);
+    if (!admission) return -1;
+    std::unique_lock<std::mutex> fence(pool.fence_mu, std::try_to_lock);
+    if (!fence) return -1;
+    std::unique_lock<std::mutex> lock(pool.mu, std::try_to_lock);
+    if (!lock || (pool.draining && pool.draining())) return -1;
+    if (pool.shared_budget) for (auto& item : pool.deferred) if (item.second(false)) return -1;
+    if (pool.reservoir.usage().quarantined) return 0;
+    auto& op = *op_[0];
+    return positions > op.mapped_positions() ? int64_t(op.kv_growth(positions)) : 0;
+}
+
 model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;

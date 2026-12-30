@@ -214,6 +214,7 @@ public:
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
+    int64_t kv_stall_probe(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;

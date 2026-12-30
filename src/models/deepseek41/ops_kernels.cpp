@@ -33,7 +33,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
         }
     for (auto s:br_) m_.kv_pool(card_).track(s,true);
     { auto& pool=m_.kv_pool(card_); std::lock_guard<std::mutex> guard(pool.fence_mu);
-      pool.deferred.emplace_back(this,[this]{reap_trim();}); }
+      pool.deferred.emplace_back(this,[this](bool poll){ if (poll) reap_trim(); return pending_keep_ >= 0; }); }
     for (cudaEvent_t& e : br_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "deepseek41: cannot create the attention's events";

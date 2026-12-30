@@ -35,7 +35,8 @@ struct SharedKvPool {
     }
     std::mutex fence_mu;
     std::vector<void*> readers;
-    std::vector<std::pair<void*,std::function<void()>>> deferred;
+    std::vector<std::pair<void*,std::function<bool(bool)>>> deferred;
+    std::function<bool()> draining;  // under mu
     void track(void* stream, bool add) {
         if (!stream) return;
         std::lock_guard<std::mutex> lock(fence_mu);
@@ -44,7 +45,7 @@ struct SharedKvPool {
     }
     void reap() {
         std::lock_guard<std::mutex> lock(fence_mu);
-        for (auto& x:deferred) x.second();
+        for (auto& x:deferred) x.second(true);
     }
     uint64_t shared_budget = 0;
     uint64_t kv_limit = 0;

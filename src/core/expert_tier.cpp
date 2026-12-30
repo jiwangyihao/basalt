@@ -849,7 +849,7 @@ bool ExpertTier::recall_pages(uint64_t need) {
 }
 
 void ExpertTier::shared_close() {
-    auto& p=*s_.shared_pages; std::lock_guard<std::mutex> lock(p.mu); p.recall={};
+    auto& p=*s_.shared_pages; std::lock_guard<std::mutex> lock(p.mu); p.recall={}; p.draining={};
     bool ok=true;
     for (int i=0;i<int(loans_.size());++i) {
         if (!unmap_loan(i,true)) ok=false;
@@ -917,6 +917,11 @@ void ExpertTier::open_wave_cache() {
         if (!cache_buf_) { wave_failed_=true; return; }
         for (auto& slot:cache_slots_) if (cudaEventCreateWithFlags(&slot.done,cudaEventDisableTiming)!=cudaSuccess) { wave_failed_=true; return; }
         pool->recall=[this](uint64_t need){return recall_pages(need);};
+        pool->draining = [this] {
+            if (lease_active_.load(std::memory_order_acquire)) return true;
+            for (const auto& loan : loans_) if (loan.state == Loan::Retiring) return true;
+            return false;
+        };
         basalt::log::info(s_.area.c_str(),"LFU shared max_slots=%zu stride=%zu pre_split=1 cap_pct=%d",n,cache_stride_,boost_cap_);
         return;
     }
