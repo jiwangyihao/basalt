@@ -1,6 +1,30 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+struct WaveTrace {
+    cudaEvent_t marks[4]{};
+    bool active = false;
+    explicit WaveTrace(bool enabled) {
+        if (!enabled) return;
+        for (auto& e : marks) if (cudaEventCreate(&e) != cudaSuccess) return;
+        active = true;
+    }
+    ~WaveTrace() { for (auto e : marks) if (e) cudaEventDestroy(e); }
+    void mark(int i, cudaStream_t s) { if (active && cudaEventRecord(marks[i], s) != cudaSuccess) active = false; }
+    float wait_ms(int w) {
+        float ms = -1;
+        if (active && cudaEventSynchronize(marks[2*w+1]) == cudaSuccess &&
+            cudaEventElapsedTime(&ms, marks[2*w], marks[2*w+1]) == cudaSuccess) return ms;
+        return -1;
+    }
+};
+}
+
 namespace basalt::models::deepseek41 {
 
 // The routed experts of a window. The tier is asked once per distinct expert of the window; each card runs what it holds
@@ -67,7 +91,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = tier_->fetch_rows(tl, lk, start);
+    using Plan = core::ExpertTier::WavePlan;
+    const bool pipeline = per_expert && layer_is_exl3(el) && !peer;
+    const Plan plan = pipeline ? tier_->plan_rows(tl, lk, start) : Plan{};
+    static const bool trace = std::getenv("BASALT_WAVE_TRACE") != nullptr;
+    WaveTrace diag(trace && plan.waves);
+    const int n_fetched = pipeline ? tier_->submit_rows(plan, lk, start) : tier_->fetch_rows(tl, lk, start);
+    const auto cancel = [&] { if (plan.epoch) tier_->abort_waves(st); return false; };
+    if (n_fetched < 0) { err = "Keeper transfer failed"; return cancel(); }
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
@@ -126,7 +157,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                                                ex_rows_, stream);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
-    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
+    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base, int wave = 0) -> bool {
         unsigned long long ptr[core::ExpertTier::kMaxK];
         int32_t gstart[core::ExpertTier::kMaxK + 1];
         int32_t dst[kLookupK], tok_i[kLookupK];
@@ -136,7 +167,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, g_.n_ff_exp);
         int ng = 0, ne = 0;
         for (int i = 0; i < nu; ++i) {
-            if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+            if (!lk.dev[i] || lk.fetched[i] != fetched || (wave && plan.items[i].owner != (wave == 1 ? Plan::W0 : Plan::W1))) continue;
             const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
             const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
             ptr[ng] = (unsigned long long) lk.dev[i];
@@ -146,7 +177,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             gu_t_of[ng] = gt;
             d_t_of[ng] = dt;
             up_off_of[ng] = lb.up_off;
-            for (int j = start[i]; j < start[i + 1]; ++j) {
+            const int begin = wave ? plan.items[i].row_begin : start[i];
+            const int end = wave ? plan.items[i].row_end : start[i+1];
+            for (int j = begin; j < end; ++j) {
                 dst[ne] = row[j];
                 tok_i[ne] = tok[j];
                 ++ne;
@@ -250,10 +283,20 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     };
     if (per_expert) {
         if (!dispatch_v8(false, ex_plan_)) {
+            if (plan.waves) return cancel();
             if (n_fetched) tier_->release_fetch(st);
             return false;
         }
-        if (n_fetched) {
+        if (plan.waves) {
+            for (int w = 0; w < plan.waves; ++w) {
+                diag.mark(2*w, st);
+                if (!tier_->wave_fence(st, plan, w, false)) { err = "Keeper wave wait failed"; return cancel(); }
+                diag.mark(2*w+1, st);
+                // put_words and every consumer use st, so the descriptor can be reused in stream order.
+                if (!dispatch_v8_exl3(true, ex_plan2_, w + 1)) return cancel();
+                if (!tier_->wave_fence(st, plan, w, true)) { err = "Keeper wave release failed"; return cancel(); }
+            }
+        } else if (n_fetched) {
             if (!tier_->await_fetch(st, err)) return false;
             const bool ok = dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
@@ -317,7 +360,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         overlap_ok = fn(ctx);
     }
     // the CPU's share ran while the GPU works; its rows land in their rows
+    const auto jt = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (cpu) join.now();
+    const auto join_us = trace && cpu ? std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-jt).count() : 0;
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
@@ -329,7 +375,17 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
-    tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+    if (trace && plan.epoch) {
+        std::fprintf(stderr, "WP %llu L%d T%d quota=%d dma=%zu,%zu join_us=%lld wait_ms=%f,%f host=%zu\n",
+            (unsigned long long)plan.epoch, tl, T, plan.quota, plan.dma[0], plan.dma[1], (long long)join_us,
+            plan.waves ? diag.wait_ms(0) : 0.f, plan.waves > 1 ? diag.wait_ms(1) : 0.f, sizeof(plan));
+        for (int i=0; i<plan.count; ++i) {
+            const auto& e=plan.items[i];
+            std::fprintf(stderr,"WP_ID %llu %d %d %d %zu %zu %d %d\n", (unsigned long long)plan.epoch,
+                         e.unique_id, int(e.owner), e.bank, e.offset, e.bytes, e.row_begin, e.row_end);
+        }
+    }
+    tier_->mark_gap(st);
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;

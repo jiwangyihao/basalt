@@ -203,6 +203,14 @@ public:
     static constexpr int kMaxRows = 64;   ///< rows of the widest window the CPU's share quantizes
 
     /// The tier lookup of one layer's routed experts.
+    struct WavePlan {
+        enum Owner : uint8_t { Skip, Resident, CPU, W0, W1 };
+        struct Item { int unique_id, row_begin, row_end, bank; size_t offset, bytes; Owner owner; };
+        uint64_t epoch = 0;
+        int layer = -1, first = 0, waves = 0, sent = 0, quota = 0, count = 0;
+        size_t dma[2]{};
+        Item items[kMaxK];
+    };
     struct Lookup {
         int k = 0;
         const uint8_t* dev[kMaxK] = {};    ///< device blob of an expert the VRAM tier holds, else null
@@ -403,6 +411,10 @@ public:
     /// most used first. The fetches themselves populate the cache, so the caller skips CPU promotions.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
+    WavePlan plan_rows(int layer, const Lookup& lk, const int* start);
+    int submit_rows(const WavePlan& p, Lookup& lk, const int* start);
+    bool wave_fence(cudaStream_t main, const WavePlan& p, int w, bool consumed);
+    void abort_waves(cudaStream_t main);
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
@@ -830,6 +842,11 @@ private:
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
+    bool wave_failed_ = false;
+    uint64_t next_epoch_ = 0, submitted_ = 0, bank_epoch_[2]{};
+    int next_wave_ = 0;
+    bool waiting_ = false;
+    cudaEvent_t ready_[2]{};
     cudaEvent_t fetch_ev_ = nullptr;
     cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
     uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())

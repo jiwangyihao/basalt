@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
+#include "keeper_waves.hpp"
 
 #include <algorithm>
 #include <array>
@@ -786,9 +787,111 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, const std::vector<i
     return fetch_impl(layer, lk, use, nullptr, warm);
 }
 
+ExpertTier::WavePlan ExpertTier::plan_rows(int layer, const Lookup& lk, const int* start) {
+    WavePlan p{};
+    p.layer = layer;
+    if (keeper_stage_ || mounted_.empty() || !fetch_scratch_ || fetch_scratch_banks_ != 2) return p;
+    p.epoch = ++next_epoch_;
+    p.first = fetch_scratch_bank_;
+    p.count = lk.k;
+    int misses = 0;
+    for (int i = 0; i < lk.k; ++i) if (lk.host[i] && !lk.dropped[i]) ++misses;
+    const int regime = policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
+    p.quota = policy::adaptive_bus_count(misses, 0, bus_share_[regime].load(std::memory_order_relaxed));
+    KeeperWaves pack{size_t(fetch_scratch_bank_bytes_), p.quota};
+    int order[kMaxK], eligible = 0;
+    for (int i = 0; i < lk.k; ++i) {
+        auto& e = p.items[i];
+        e = {lk.experts[i], start[i], start[i + 1], -1, 0, 0, WavePlan::Skip};
+        if (lk.dropped[i]) continue;
+        e.bytes = blob_bytes_at(layer, e.unique_id);
+        if (lk.dev[i] || lk.peer[i]) { e.owner = WavePlan::Resident; continue; }
+        e.owner = WavePlan::CPU;
+        if (lk.host[i] && e.bytes && e.bytes <= pack.capacity && pinned(layer, e.unique_id)) order[eligible++] = i;
+    }
+    // One copy serves every row. Prioritize multi-row CPU work per byte; keep CSR output order.
+    std::sort(order, order + eligible, [&](int a, int b) {
+        const auto& x = p.items[a];
+        const auto& y = p.items[b];
+        const auto lhs = uint64_t(x.row_end - x.row_begin) * y.bytes;
+        const auto rhs = uint64_t(y.row_end - y.row_begin) * x.bytes;
+        return lhs == rhs ? a < b : lhs > rhs;
+    });
+    for (int j = 0; j < eligible && pack.sent < p.quota; ++j) {
+        auto& e = p.items[order[j]];
+        if (!pack.add(e.bytes, e.offset)) continue;
+        e.bank = p.first ^ pack.wave;
+        e.owner = pack.wave ? WavePlan::W1 : WavePlan::W0;
+        p.dma[pack.wave] += e.bytes;
+    }
+    p.sent = pack.sent;
+    p.waves = pack.sent ? 1 + pack.wave : 0;
+    return p;
+}
+
+int ExpertTier::submit_rows(const WavePlan& p, Lookup& lk, const int* start) {
+    if (wave_failed_ || (p.epoch && fetch_scratch_used_)) return -1;
+    if (!p.epoch) return fetch_rows(p.layer, lk, start);
+    if (p.epoch != next_epoch_ || p.epoch <= submitted_ || p.first != fetch_scratch_bank_ || p.count != lk.k) return -1;
+    submitted_ = p.epoch;
+    fetch_active_.store(false, std::memory_order_relaxed);
+    if (!p.sent) return 0;
+    next_wave_ = 0;
+    fetch_scratch_used_ = true;
+    for (int w = 0; w < p.waves; ++w) {
+        const int bank = p.first ^ w;
+        if (fetch_scratch_released_[bank] &&
+            cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0) != cudaSuccess) return -1;
+        fetch_scratch_released_[bank] = false;
+        bank_epoch_[bank] = p.epoch;
+        for (int i = 0; i < lk.k; ++i) {
+            const auto& e = p.items[i];
+            if (e.bank != bank) continue;
+            auto* dst = fetch_scratch_ + bank * fetch_scratch_bank_bytes_ + e.offset;
+            if (cudaMemcpyAsync(dst, lk.host[i], e.bytes, cudaMemcpyHostToDevice, fetch_stream_) != cudaSuccess) return -1;
+            lk.dev[i] = dst;
+            lk.host[i] = nullptr;
+            lk.fetched[i] = true;
+            ++fetched_; --cpu_;
+        }
+        if (cudaEventRecord(ready_[bank], fetch_stream_) != cudaSuccess) return -1;
+    }
+    if (cudaEventRecord(fetch_ev_, fetch_stream_) != cudaSuccess) return -1;
+    fetch_main_ = true;
+    fetch_peer_ = nullptr;
+    fetch_active_.store(true, std::memory_order_release);
+    return p.sent;
+}
+
+bool ExpertTier::wave_fence(cudaStream_t main, const WavePlan& p, int w, bool consumed) {
+    if (wave_failed_ || !fetch_scratch_used_ || p.epoch != submitted_ || w != next_wave_ ||
+        w >= p.waves || consumed != waiting_) return false;
+    const int bank = p.first ^ w;
+    if (bank_epoch_[bank] != p.epoch || fetch_scratch_bank_ != bank) return false;
+    const auto rc = consumed ? cudaEventRecord(fetch_done_ev_[bank], main)
+                             : cudaStreamWaitEvent(main, ready_[bank], 0);
+    if (rc != cudaSuccess) return false;
+    waiting_ = !consumed;
+    if (consumed) {
+        fetch_scratch_released_[bank] = true;
+        fetch_scratch_bank_ ^= 1;
+        fetch_scratch_used_ = ++next_wave_ != p.waves;
+    }
+    return true;
+}
+
+void ExpertTier::abort_waves(cudaStream_t main) {
+    wave_failed_ = true;
+    fetch_active_.store(false, std::memory_order_relaxed);
+    const auto a = cudaStreamSynchronize(fetch_stream_);
+    const auto b = cudaStreamSynchronize(main);
+    if (a != cudaSuccess || b != cudaSuccess) (void) cudaDeviceSynchronize();
+}
+
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
+    if (wave_failed_) return -1;
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (!mounted_.empty()) {

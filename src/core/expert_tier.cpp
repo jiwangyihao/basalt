@@ -63,6 +63,8 @@ ExpertTier::~ExpertTier() {
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
+    if ((wave_failed_ || fetch_scratch_used_) && cudaDeviceSynchronize() != cudaSuccess) return;
+    for (auto e : ready_) if (e) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
     close_fetch_scratch();
     if (keeper_stage_) cudaFreeHost(keeper_stage_);
@@ -740,7 +742,9 @@ bool ExpertTier::mount_experts(std::string& err) {
     size_t avail = 0, total = 0;
     if (!mounted_ram_bytes_ || cudaMemGetInfo(&avail, &total) != cudaSuccess || avail <= floor + 2 * bank)
         return true;
-    if (cudaEventCreateWithFlags(&fetch_done_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
+    if (cudaEventCreateWithFlags(&ready_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ready_[1], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_done_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_done_ev_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaMalloc(&fetch_scratch_, 2 * bank) != cudaSuccess) {
         (void) cudaGetLastError();
