@@ -754,6 +754,7 @@ private:
     bool mount_experts(std::string& err);
     bool finish_placement(OpenProbe& p, uint64_t avail, uint64_t ram_floor, uint64_t est_ram_bytes,
                           bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads, std::string& err);
+    uint8_t* keeper_promoted_ = nullptr;
     std::vector<const uint8_t*> mounted_;  ///< immutable expert addresses indexed by layer/expert
     uint64_t mounted_gpu_bytes_ = 0, mounted_ram_bytes_ = 0;
     std::vector<void*> keeper_pins_;   ///< Only registrations owned by this worker.
