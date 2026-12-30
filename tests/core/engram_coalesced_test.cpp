@@ -6,16 +6,15 @@
 #include <random>
 using namespace basalt::ngram;
 using namespace basalt::models::deepseek41;
-static int ro(int f){int fd=open(("/proc/self/fd/"+std::to_string(f)).c_str(),O_RDONLY);assert(fd>=0);close(f);return fd;}
-static int sealed(const void* b,size_t n){int f=memfd_create("fixture",MFD_ALLOW_SEALING);assert(f>=0 && write(f,b,n)==(ssize_t)n && fcntl(f,F_ADD_SEALS,15)==0);return ro(f);}
+static int segment(const void* b,size_t n){int f=memfd_create("fixture",MFD_CLOEXEC);assert(f>=0 && write(f,b,n)==(ssize_t)n);return f;}
 int main(){
     constexpr int H=8192,N=65536,T=262144; std::mt19937 gen(11796);
     std::vector<uint32_t> dir(N); std::vector<uint8_t> hot(H*144), cold(((N-H+27)/28)*4096);
     for(int i=0;i<N;++i) dir[i]=i<H?(0x80000000u+i):i-H;
     std::shuffle(dir.begin(),dir.end(),gen); for(auto& x:hot)x=gen(); for(auto& x:cold)x=gen();
-    int d=sealed(dir.data(),N*4),h=sealed(hot.data(),hot.size());
+    int d=segment(dir.data(),N*4),h=segment(hot.data(),hot.size());
     FILE* file=tmpfile();assert(file && fwrite(cold.data(),1,cold.size(),file)==cold.size() && !fflush(file));
-    int c=ro(dup(fileno(file))); char spec[128]; snprintf(spec,sizeof spec,"%d:%d:%d:%d:%d:4002",d,h,c,N,H);
+    int c=dup(fileno(file)); char spec[128]; snprintf(spec,sizeof spec,"%d:%d:%d:%d:%d:4002",d,h,c,N,H);
     setenv("BASALT_ENGRAM_SPLIT",spec,1);setenv("BASALT_ENGRAM_INPLACE","0",1);
     setenv("BASALT_PLE_COALESCE_WINDOW_TOKENS","262144",1);assert(Coalesced::window()==262144);
     assert(Coalesced::fits((2ull<<30)/144,10ull<<30));

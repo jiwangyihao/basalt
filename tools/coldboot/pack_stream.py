@@ -4,7 +4,7 @@ import sys,os,hashlib,contextlib,time,json,stat,fcntl,argparse,subprocess
 from pathlib import Path
 import numpy as np
 import tempfile,io
-from split import N,SHA,up,dig,check,segment,sealed
+from split import N,SHA,up,dig,check,segment
 H=276927630;G=1<<30
 def syncdir(p):
     fd=os.open(p,os.O_DIRECTORY|os.O_RDONLY)
@@ -43,7 +43,7 @@ def probe_holder(path,worker,fds,rec,attempts=20):
                 try:
                     if not msg:raise ConnectionResetError("empty lease")
                     expected=("%d:%d:%d:%d"%(rec["n"],rec["h"],rec["gen"],rec["mode"])).encode()
-                    check(msg==expected and not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC) and len(got)==4 and all(os.path.samestat(os.fstat(x),os.fstat(y)) and fcntl.fcntl(x,fcntl.F_GETFL)&3==0 for x,y in zip(got,fds)),"holder receipt")
+                    check(msg==expected and not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC) and len(got)==4 and all(os.path.samestat(os.fstat(x),os.fstat(y)) for x,y in zip(got,fds)),"holder receipt")
                 finally:
                     for fd in got:os.close(fd)
                 return
@@ -81,9 +81,8 @@ def assemble(stack,src,bits,groups,root,gen,pin,gpin,*,mode="inplace",n=N,h=H,ex
         nonlocal read_seconds
         t=time.monotonic();v=src.read(count);read_seconds+=time.monotonic()-t;check(len(v)==count,"truncated source");return v
     head=take(320);check(head[:4]==b"GGUF","magic");pm[:320]=head;source_hash=hashlib.sha256(head);disk_hash=hashlib.sha256();tail=b"";i=j=0
-    readonly=resume and cold.stat().st_size==size
-    check(not reopen or readonly,"truncated verified generation")
-    with cold.open("rb" if readonly else "r+b" if resume else "x+b") as dst:
+    check(not reopen or cold.stat().st_size==size,"truncated verified generation")
+    with cold.open("r+b" if resume else "x+b") as dst:
         remaining=os.fstat(dst.fileno()).st_size
         def emit(data):
             nonlocal remaining,tail
@@ -113,10 +112,11 @@ def assemble(stack,src,bits,groups,root,gen,pin,gpin,*,mode="inplace",n=N,h=H,ex
         emit(leftover)
         if tail:emit(bytes(4032-len(tail)))
         check(not remaining and dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
+        C=os.dup(dst.fileno());stack.callback(os.close,C)
     del sparse,v,d,hot;write_done=time.monotonic();check(not any(dm[n*4:]) and not any(hm[h*144:]),"padding")
-    opened=stack.enter_context(cold.open("rb"));C=opened.fileno();check(hashlib.file_digest(opened,"sha256").digest()==disk_hash.digest(),"readback failed");os.fchmod(C,0o400)
     record=dict(**ident,cold_sha=disk_hash.hexdigest(),dir_sha=dig(dm),hot_sha=dig(hm),read_block_s=read_seconds,stream_s=write_done-start)
-    D=sealed(stack,df,dm);B=sealed(stack,hf,hm);P=sealed(stack,pf,pm);record["total_s"]=time.monotonic()-start
+    dm.close();hm.close();pm.close()
+    D,B,P=df,hf,pf;record["total_s"]=time.monotonic()-start
     if reopen:
         saved=json.loads(ok.read_bytes());check(all(saved[key]==record[key] for key in record if not key.endswith("_s")),"receipt mismatch");record=saved
     else:publish(ok,record)

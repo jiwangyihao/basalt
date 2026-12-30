@@ -20,7 +20,13 @@ class Tests(unittest.TestCase):
      for i in range(2):
       with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
        s.settimeout(3);s.connect(sock);msg,got,_,_=socket.recv_fds(s,128,4);self.assertEqual(len(got),4)
-       for x,y in zip(got,fds):self.assertTrue(os.path.samestat(os.fstat(x),os.fstat(y)));os.close(x)
+       for x,y in zip(got,fds):
+        try:
+         original=os.pread(x,1,0);changed=bytes([original[0]^1])
+         self.assertEqual(os.pwrite(x,changed,0),1)
+         self.assertEqual(os.pread(y,1,0),changed)
+         os.pwrite(x,original,0)
+        finally:os.close(x)
     finally:server.terminate();server.wait()
     with self.assertRaises(ValueError):switch(self.root,gen,None,rec)
  def test_layouts(self):self.build(lease=True);self.build(resume=True);self.build(2,sparse=False)

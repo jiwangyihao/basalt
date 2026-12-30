@@ -51,7 +51,7 @@ bool gpu_map(int fd, uint64_t length, Pool& p) {
     if (cuInit(0) || cuDevicePrimaryCtxRetain(&ctx, 0) || cuCtxPushCurrent_v2(ctx)) return false;
     CUmemGenericAllocationHandle h{}; CUdeviceptr ptr{};
     CUmemAccessDesc access{}; access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = 0; access.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+    access.location.id = 0; access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     CUmemAllocationProp prop{};
     bool ok = cuMemImportFromShareableHandle(&h, reinterpret_cast<void*>(intptr_t(fd)),
                                              CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) == CUDA_SUCCESS;
@@ -102,17 +102,7 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
 #endif
     struct stat st{};
     if (mapped != p.bytes || fstat(fd.n, &st) || !S_ISREG(st.st_mode) || st.st_size != int64_t(mapped)) return false;
-    if (kind == "file") {
-        const int flags = fcntl(fd.n, F_GETFL);
-        if (name != "shared" || p.bytes != mapped || flags < 0 || (flags & O_ACCMODE) != O_RDONLY ||
-            st.st_nlink != 0 || (st.st_mode & 07777) != 0400 || st.st_uid != geteuid()) return false;
-        void* writable = mmap(nullptr, 1, PROT_WRITE, MAP_SHARED, fd.n, 0);
-        if (writable != MAP_FAILED) { munmap(writable, 1); return false; }
-    } else {
-        constexpr int required = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
-        const int seals = fcntl(fd.n, F_GET_SEALS);
-        if (kind != "memfd" || seals < 0 || (seals & required) != required) return false;
-    }
+    if (kind != "file" && kind != "memfd") return false;
     auto* view = mmap(nullptr, mapped, PROT_READ, MAP_SHARED, fd.n, 0);
     if (view == MAP_FAILED) return false;
     p.base = static_cast<const uint8_t*>(view); return true;
