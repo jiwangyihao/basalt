@@ -1,4 +1,5 @@
 #include "basalt/platform/keeper.hpp"
+#include "basalt/platform/direct_layout.hpp"
 #include "basalt/platform/keeper_check.hpp"
 #include "basalt/platform/finished.hpp"
 #include <charconv>
@@ -75,7 +76,8 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
     if (sock.n < 0 || connect(sock.n, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) return false;
     timeval timeout{10, 0};
     if (setsockopt(sock.n, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) return false;
-    std::string req = "MOUNT " + key + " " + name + "\n";
+    const bool direct = key.substr(0, key.find(' ')) == direct_layout::abi;
+    std::string req = (direct ? "MOUNT1 " : "MOUNT ") + key + " " + name + "\n";
     if (send(sock.n, req.data(), req.size(), MSG_NOSIGNAL) != ssize_t(req.size())) return false;
     char buf[1024]; alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))]{};
     iovec io{buf, sizeof(buf)}; msghdr m{}; m.msg_iov = &io; m.msg_iovlen = 1;
@@ -95,6 +97,11 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
     if (!reply.starts_with(prefix) || reply.back() != 10) return false;
     std::istringstream in(reply.substr(prefix.size())); std::string kind, extra; uint64_t mapped;
     if (!(in >> kind >> p.bytes >> mapped) || (in >> extra) || !p.bytes || mapped < p.bytes || mapped > INT64_MAX) return false;
+    if (direct) {
+        if (name == "gpu") { if (p.bytes != direct_layout::gpu) return false; }
+        else if (name == "cpu") { if (p.bytes != direct_layout::cpu || kind != "memfd") return false; }
+        else if (name != "shared" || p.bytes != direct_layout::shared || kind != "file") return false;
+    }
     const bool on_device = name == "gpu" || name == "finished";
     if (kind == "cuda") return !offline && on_device && gpu_map(fd.n, mapped, p);
 #ifndef KEEPER_CPU_PROBE
@@ -132,7 +139,23 @@ struct Generation {
     bool valid = false;
     explicit Generation(bool offline = false) {
         std::string line, path, extra;
-        std::ifstream input(env("BASALT_KEEPER_MAP"));
+        std::ifstream file(env("BASALT_KEEPER_MAP"));
+        if (!file || file.seekg(0, std::ios::end).tellg() > (16 << 20)) return;
+        file.seekg(0);
+        std::string raw((std::istreambuf_iterator<char>(file)), {});
+        std::istringstream input(raw);
+        const std::string abi = env("BASALT_KEEPER_ABI");
+        const bool direct = abi == direct_layout::abi;
+        if (abi.starts_with("direct") && !direct) return;
+        if (direct != (std::getenv("BASALT_DIRECT_LAYOUT") != nullptr)) return;
+        if (direct && std::string(env("BASALT_DIRECT_LAYOUT")) != "1") return;
+        if (direct) {
+            std::string digest;
+            const auto body = raw.find(10);
+            if (body == std::string::npos ||
+                !sha256(raw.data(), raw.size(), digest) || digest != env("BASALT_KEEPER_MAP_SHA256") ||
+                !sha256(raw.data()+body+1, raw.size()-body-1, digest) || digest != direct_layout::map_body) return;
+        }
         std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> spans;
         const std::string key = std::string(env("BASALT_KEEPER_ABI")) + " " + env("BASALT_KEEPER_GEN");
         if (!std::getline(input, line) || line != key || key.front() == 32 || key.back() == 32 ||
@@ -330,7 +353,8 @@ int finished_check(bool hold) {
 }
 
 bool enabled() {
-    static const bool on = std::getenv("BASALT_KEEPER_MAP") || std::getenv("BASALT_KEEPER_SOCKET") ||
+    static const bool on = std::getenv("BASALT_DIRECT_LAYOUT") || std::getenv("BASALT_KEEPER_MAP") ||
+                           std::getenv("BASALT_KEEPER_SOCKET") ||
                            std::getenv("BASALT_KEEPER_ABI") || std::getenv("BASALT_KEEPER_GEN") ||
                            finished_requested();
     return on;

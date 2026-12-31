@@ -97,12 +97,47 @@ class ModelSpec:
     vision_exe: str | None = None
 
 
+class KeeperModel:
+    """Read the compact metadata view; tensor offsets stay in the logical model."""
+    def __init__(self, path):
+        import hashlib
+        from model_file import HEADER, HEADER_BYTES, ENTRY, MAGIC, MAX_SECTIONS
+        self.path = path
+        raw = Path(os.environ["BASALT_KEEPER_META_VIEW"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != os.environ["BASALT_KEEPER_META_SHA256"]:
+            raise ValueError("Keeper metadata digest mismatch")
+        prefix, _, body = raw.partition(b"\n")
+        expected = ["KMeta1", *(os.environ["BASALT_KEEPER_"+k] for k in ("ABI","GEN","SOURCE_SHA256","MAP_SHA256")), path]
+        if prefix.decode().split() != expected or len(body) < HEADER_BYTES:
+            raise ValueError("Keeper metadata identity mismatch")
+        magic, _, count, *_ = HEADER.unpack_from(body)
+        if magic != MAGIC or count > MAX_SECTIONS:
+            raise ValueError("bad Keeper model header")
+        self.sections, self.payload = {}, {}
+        cursor = HEADER_BYTES
+        for i in range(count):
+            name, off, size, digest, *_ = ENTRY.unpack_from(body, HEADER.size+i*ENTRY.size)
+            name = name.rstrip(b"\0").decode()
+            self.sections[name] = (off, size, digest)
+            if name in ("meta", "tokenizer/tokenizer_config.json", "tokenizer/special_tokens_map.json", *TOKENIZER_SECTIONS):
+                data = body[cursor:cursor+size]
+                if len(data) != size or hashlib.sha256(data).digest() != digest:
+                    raise ValueError(f"invalid Keeper metadata section: {name}")
+                self.payload[name] = data
+                cursor += size
+        if cursor != len(body) or "meta" not in self.payload:
+            raise ValueError("incomplete Keeper metadata")
+
+    def read(self, key):
+        return self.payload[key]
+
+
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
     set up)."""
     path, vision = spec.path, spec.vision
-    mf = ModelFile(path)
+    mf = KeeperModel(path) if os.environ.get("BASALT_DIRECT_LAYOUT") == "1" else ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
     cdir = cache_dir(mf)

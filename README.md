@@ -13,7 +13,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek
 cmake --build build --target basalt
 ```
 
-The in-tree `ext/` hooks support external Engram tables. WavePlan schedules expert transfers; the Hot40 split keeps 276,927,630 rows resident and reads cold rows from disk. Split mode requires a compatible external lease provider. This repository does not distribute weights or a running Keeper.
+The native Hot50 lease maps one shared file: a page-aligned uint32 directory followed by 349,376,260 packed 144-byte hot rows. The directory high bit routes both prefetch and lookup. Cold rows occupy 28 slots per 4096-byte page. The two hot descriptors in the lease alias one file; their sizes must not be added.
+
+Start one fresh generation from the release root with Python 3.11+, NumPy, the built CUDA engine and `ext/keeper/keeper-standalone`:
+
+```sh
+python3 tools/coldboot/coldboot_formal.py --config "$CONFIG"
+```
+
+Supply JSON with `root` (fresh private state directory), `trunk_url` (HTTPS directory of the three tiers or a `{file}` template), `engram_url` (range-capable HTTPS file), `mask` (unified bitmap), `expert_profile` and `proj_edit`. Paths resolve from the engine release. Optional `gen`, `port`, `workers`, `reserve_mib` and `table` default to 1, 18090, 8, 8192 and `data/experts.tsv`. Use `BASALT_DOWNLOAD_TOKEN` for optional HTTPS bearer access. Keep the supervisor running. It writes `receipt.json` under the state root, binds loopback, and closes its own children on termination. The 49.716 GiB hot store is memory-only. The 61,242,015,744-byte cold file and 19,200,646,767-byte shared pool require disk space in addition to the reserve. Neither model weights nor credentials are bundled.
 
 For a single Keeper-backed card with `--max-running 16 --max-context 1048576 --kv-pool 4194304`, the default shared KV/expert cache budget is 6144 MiB. Set `BASALT_SHARED_POOL_MIB=0` to disable sharing. A 4M aggregate KV cap is not 16 simultaneous full 1M contexts.
 

@@ -9,61 +9,6 @@
 #include "split_engram.hpp"
 #include <stdexcept>
 #include <algorithm>
-namespace {
-struct HotExtra {
-    static constexpr size_t rows = 768022850, bins = (rows + 1023) / 1024 + 1;
-    struct Part {
-        void* mapping = MAP_FAILED;
-        size_t size = 0;
-        const uint32_t *index = nullptr, *ids = nullptr;
-        const unsigned char* values = nullptr;
-        ~Part() { if (mapping != MAP_FAILED) munmap(mapping, size); }
-    };
-    Part parts[6];
-    size_t count = 0;
-    HotExtra() {
-        const char* dir = getenv("HOT_EXTRA");
-        if (!dir || !*dir) return;
-        const char* setting = getenv("HOT_EXTRA_PARTS");
-        if (setting && (!*setting || setting[1] || *setting < '4' || *setting > '6'))
-            throw std::runtime_error("HOT_EXTRA_PARTS must be 4, 5 or 6");
-        const size_t limit = setting ? size_t(*setting - '0') : 4;
-        for (auto& part : parts) {
-            if (count == limit) break;
-            const std::string path = std::string(dir) + "/part" + std::to_string(count);
-            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) throw std::runtime_error("extra hot file");
-            struct stat st{};
-            if (!fstat(fd, &st) && st.st_size >= int64_t(4096 + bins * 4)) {
-                part.size = st.st_size;
-                part.mapping = mmap(nullptr, part.size, PROT_READ, MAP_SHARED, fd, 0);
-            }
-            close(fd);
-            if (part.mapping == MAP_FAILED) throw std::runtime_error("extra hot mmap");
-            const auto* h = static_cast<const uint64_t*>(part.mapping);
-            if (h[0] != 7301 || h[1] != rows || h[2] != count || h[3] > rows ||
-                4096 + bins * 4 + h[3] * 148 != part.size) throw std::runtime_error("extra hot shape");
-            part.index = static_cast<const uint32_t*>(part.mapping) + 1024;
-            if (part.index[0] || part.index[bins-1] != h[3] || !std::is_sorted(part.index, part.index + bins))
-                throw std::runtime_error("extra hot offsets");
-            part.ids = part.index + bins;
-            part.values = reinterpret_cast<const unsigned char*>(part.ids + h[3]);
-            ++count;
-        }
-    }
-    const unsigned char* find(uint32_t row) const {
-        if (row >= rows) return nullptr;
-        for (size_t i = 0; i < count; ++i) {
-            const auto& p = parts[i];
-            const auto k = row / 1024;
-            const auto end = p.ids + p.index[k+1];
-            const auto it = std::lower_bound(p.ids + p.index[k], end, row);
-            if (it != end && *it == row) return p.values + 144 * (it - p.ids);
-        }
-        return nullptr;
-    }
-};
-}
 #include "basalt/ngram/coalesced.hpp"
 #include <algorithm>
 #include <atomic>
@@ -806,8 +751,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 std::memcpy(dst,m.split.hot+uint64_t(slot)*rb,rb);++m.ram_hits;continue;
             }
             if(slot>=m.split.N-m.split.H){m.error="invalid cold slot";break;}
-            static const HotExtra extra;
-            if(auto hit=extra.find(rows[i])){std::memcpy(dst,hit,rb);++m.ram_hits;continue;}
             ++m.cold;
             if(window) ++window->probes;
             if(window && !m.split.original) if(const auto* p=window->lookup(slot)){

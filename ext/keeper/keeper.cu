@@ -1,4 +1,5 @@
 #include <cuda.h>
+#include "../../include/basalt/platform/direct_layout.hpp"
 #include <sys/random.h>
 #include <cerrno>
 #include <sys/vfs.h>
@@ -217,17 +218,18 @@ struct Server {
         }
         auto w=split(line,32);
         need(w.size()>=3 && w[1]==abi && w[2]==gen,"identity");
-        if(w[0]=="SEAL" && w.size()==3){
+        const bool direct = abi == basalt::direct_layout::abi;
+        if(w[0]==(direct ? "SEAL1" : "SEAL") && w.size()==3){
             for(auto& e:pools) need(e.second.filled==e.second.size,"incomplete");
             for(auto& e:pools) e.second.seal();
             ready=true; reply(s,"OK "+line); return;
         }
         need(w.size()>=4 && pools.count(w[3]),"pool"); auto& p=pools.at(w[3]);
-        if(w[0]=="WRITE" && w.size()==7){
+        if(w[0]==(direct ? "WRITE1" : "WRITE") && w.size()==7){
             need(!ready,"sealed"); p.ingest(s,number(w[4]),number(w[5]),w[6]);
             reply(s,"OK "+line); return;
         }
-        need(w[0]=="MOUNT" && w.size()==4,"operation"); need(ready,"unsealed");
+        need(w[0]==(direct ? "MOUNT1" : "MOUNT") && w.size()==4,"operation"); need(ready,"unsealed");
         reply(s,"OK "+line+(p.allocated?" cuda ":p.file?" file ":" memfd ")+to_string(p.size)+" "+to_string(p.mapped),p.fd.n);
     }
 };
@@ -242,6 +244,12 @@ int main(int argc,char** argv) try {
     need(!path.empty() && path.size()<sizeof addr.sun_path,"socket-path");
     auto slash=path.rfind(47); string parent=slash==string::npos?".":path.substr(0,slash);
     struct stat st{}; need(stat(parent.c_str(),&st)==0 && st.st_uid==geteuid() && (st.st_mode&0777)==0700,"private-directory");
+    if (server.abi.rfind("direct",0)==0) {
+        namespace layout = basalt::direct_layout;
+        need(server.abi==layout::abi && mode=="cuda" && argc==8 &&
+             argv[5]=="gpu:gpu:"+to_string(layout::gpu) && argv[6]=="cpu:host:"+to_string(layout::cpu) &&
+             argv[7]=="shared:file:"+to_string(layout::shared), "direct1-layout");
+    }
     for(int i=5;i<argc;++i){
         auto a=split(argv[i],58);
         need(a.size()==3 && a[0].size()<=128 && !server.pools.count(a[0]) && (a[1]=="host" || a[1]=="gpu" || (a[0]=="shared" && a[1]=="file")),"pool-spec");

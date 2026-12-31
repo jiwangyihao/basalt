@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Foreground supervisor for one fresh direct1 generation."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+BASE = Path(__file__).resolve().parents[2]
+KEEP = BASE / "ext/keeper"
+sys.path.insert(0, str(KEEP))
+import direct
+import direct_stream as stream
+import lease
+import split
+
+PROFILE = BASE / "heliostat/deepseek-v4.1-flash-1214.json"
+POOLS = dict(gpu=76716943872, cpu=120193402368, shared=19200646767)
+HOT = 53382279168
+COLD = 61242015744
+SOURCE = 110595290720
+PY = [sys.executable, "-B"]
+clock = time.monotonic
+
+
+def check(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def config(path):
+    c = json.loads(Path(path).read_text())
+    for key in ("trunk_url", "engram_url"):
+        u = urlsplit(c[key])
+        check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
+    c.setdefault("gen", 1)
+    c.setdefault("workers", 8)
+    c.setdefault("port", 18090)
+    c.setdefault("reserve_mib", 8192)
+    c.setdefault("table", "data/experts.tsv")
+    for name, limit in (("gen", 2**63-1), ("workers", 16), ("port", 65535), ("reserve_mib", 2**31)):
+        check(type(c[name]) is int and 0 < c[name] <= limit, name)
+    for key in ("root", "mask", "expert_profile", "proj_edit", "table"):
+        check(isinstance(c[key], str) and c[key], key)
+        c[key] = (BASE / c[key]).resolve()
+    return c
+
+
+def resources(root):
+    raw = subprocess.check_output(["nvidia-smi", "-i", "0",
+        "--query-gpu=compute_cap,memory.used,memory.free", "--format=csv,noheader,nounits"],
+        timeout=8, text=True)
+    cc, used, free = raw.strip().split(",")
+    fs = os.statvfs(root)
+    return dict(sm=cc.strip(), gpu_used=int(used)*split.MIB, gpu_free=int(free)*split.MIB,
+                ram_available=split.available(), disk_free=fs.f_bavail*fs.f_frsize)
+
+
+def admit(c, r):
+    check(r["sm"] == "12.0", "SM120 required")
+    check(r["gpu_free"] >= POOLS["gpu"] + (12 << 30) + 1792*split.MIB, "GPU headroom")
+    check(r["ram_available"] >= POOLS["cpu"] + HOT + (5 << 30), "RAM headroom")
+    check(r["disk_free"] >= POOLS["shared"] + COLD + c["reserve_mib"]*split.MIB + (128 << 20), "disk headroom")
+
+
+def preflight(c):
+    for p in (KEEP/"keeper-standalone", BASE/"bin/basalt"):
+        check(p.is_file() and os.access(p, os.X_OK), f"missing executable {p.name}")
+    for name in ("expert_profile", "proj_edit", "mask", "table"):
+        check(c[name].is_file() and c[name].stat().st_size, name)
+    check(c["mask"].stat().st_size == (split.N+7)//8, "bitmap size")
+    check(hashlib.sha256(c["table"].read_bytes()).hexdigest() == direct.TABLE_PIN, "expert table")
+    for sock in (c["root"]/"keeper/s", c["root"]/"hot.sock"):
+        check(len(os.fsencode(sock)) < 108, "shorter state root required")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", c["port"]))
+    plan = json.loads(subprocess.check_output(PY+[str(KEEP/"direct.py"), "--plan-only", "--table", str(c["table"])], cwd=BASE))
+    check(plan["pools"] == POOLS and plan["abi"] == direct.ABI, "wrong direct plan")
+    return plan
+
+
+def validate_meta(meta, plan, directory, gen):
+    check(meta["abi"] == direct.ABI and meta["gen"] == str(gen) and meta["socket"] == str(directory/"s"), "Keeper identity")
+    check(meta["source_sha256"] == plan["source_pin"] and meta["logical_model"] == stream.LOGICAL, "route")
+    check(meta["pools"] == POOLS and meta["total_bytes_written"] == sum(POOLS.values()), "incomplete pools")
+    check(meta["summary"]["gpu_experts"] == 5363 and meta["summary"]["cpu_experts"] == 9997, "expert count")
+    check(meta["experts_sha256"] == stream.EXPERTS_SHA and meta["header_sha256"] == stream.HEADER_SHA, "content")
+    for name in ("map", "meta_view"):
+        p = directory/name
+        check(meta[name+"_path"] == str(p) and hashlib.sha256(p.read_bytes()).hexdigest() == meta[name+"_sha256"], name)
+
+
+def pump(url, pipe, total=SOURCE):
+    with pipe:
+        for start in range(0,total,stream.MAX):
+            length = min(total-start,stream.MAX)
+            part = stream.fetch_range(url,start,length,total=total)
+            check(len(part)==length and pipe.write(part)==length,"short Engram stream")
+
+
+def validate_hot(rec, gen):
+    check(rec["gen"]==gen and rec["n"]==split.N and rec["h"]==split.H and rec["mode"]==0, "Hot50 geometry")
+    check(rec["sha256"]==split.SHA and rec["source_bytes"]==SOURCE and rec["cold_bytes"]==COLD, "Engram content")
+    check(rec["hot_backing"]=="memfd" and rec["resident_bytes"]==rec["mapped_bytes"]==HOT, "Hot50 residency")
+
+
+def service(c, meta, cold, env):
+    profile = json.loads(PROFILE.read_text())
+    env.update(profile["env"])
+    for name in ("abi","gen","socket","map_path","map_sha256","meta_view_path","meta_view_sha256","source_sha256"):
+        var = {"map_path":"MAP", "meta_view_path":"META_VIEW", "meta_view_sha256":"META_SHA256"}.get(name,name.upper())
+        env["BASALT_KEEPER_"+var] = meta[name]
+    files = {"--ple-file":cold,"--proj-edit":str(c["proj_edit"]),"--expert-profile":str(c["expert_profile"])}
+    args = PY + ["-m","serve.server","--engine-bin",str(BASE/"bin/basalt"),"--model",meta["logical_model"],
+                 "--host","127.0.0.1","--port",str(c["port"]),*profile["flags"]]
+    for key in profile["external_files"]:
+        args.extend([key,files[key]])
+    return args
+
+
+def ensure_alive(children):
+    for name, proc in children.items():
+        check(proc.poll() is None, f"{name} exited: {proc.returncode}")
+
+
+def until(ready, children, timeout):
+    deadline = clock()+timeout
+    while clock() < deadline:
+        ensure_alive(children)
+        if ready():
+            return
+        time.sleep(.25)
+    raise TimeoutError("stage readiness timeout")
+
+
+def healthy(port):
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/health",timeout=2) as r:
+            return json.load(r).get("loaded") is True
+    except (OSError,ValueError):
+        return False
+
+
+def run(c):
+    root=c["root"]
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check(not any(root.iterdir()) and root.stat().st_uid==os.geteuid() and not root.stat().st_mode & 0o077,
+          "need a fresh private runtime directory")
+    directory=root/"keeper"; directory.mkdir(mode=0o700)
+    hot=root/"hot.sock"; gen=str(c["gen"])
+    children={}; start=clock(); stop=threading.Event(); samples=[]
+    report=dict(loaded=False, seconds={}, pids={}, peaks={}, generation=gen)
+    def save():
+        if samples:
+            report["peaks"] = dict(samples=len(samples),gpu_used=max(s["gpu_used"] for s in samples),
+                ram_available_min=min(s["ram_available"] for s in samples),disk_free_min=min(s["disk_free"] for s in samples),
+                ram_delta=samples[0]["ram_available"]-min(s["ram_available"] for s in samples),
+                disk_delta=samples[0]["disk_free"]-min(s["disk_free"] for s in samples))
+        tmp=root/"receipt.tmp";tmp.write_text(json.dumps(report,sort_keys=True));tmp.replace(root/"receipt.json")
+    def sample():
+        while not stop.wait(2):
+            try:samples.append(resources(root))
+            except (OSError,ValueError,subprocess.SubprocessError):report["sampling_error"]=True
+    @contextlib.contextmanager
+    def stage(name):
+        report["stage"]=name;save();t=clock()
+        try:yield
+        finally:report["seconds"][name]=clock()-t
+    env={k:v for k,v in os.environ.items() if not k.startswith("BASALT_") or k.startswith("BASALT_TELEMETRY_")}
+    def spawn(name,args,**kwargs):
+        with (root/(name+".log")).open("ab") as log:
+            proc=subprocess.Popen(args,cwd=BASE,stdout=log,stderr=log,**kwargs)
+        children[name]=proc;report["pids"][name]=proc.pid;save();return proc
+    monitor=threading.Thread(target=sample,daemon=True)
+    try:
+        with stage("preflight"):
+            plan=preflight(c);samples.append(resources(root));admit(c,samples[0]);report["initial"]=samples[0]
+        monitor.start()
+        with stage("keeper"):
+            spawn("keeper",[str(KEEP/"keeper-standalone"),str(directory/"s"),direct.ABI,gen,"cuda",*plan["keeper_args_shared_file"]],env=env)
+            until(lambda:(directory/"s").is_socket(),children,60)
+        with stage("direct1"):
+            dl=env.copy();dl["BASALT_TRUNK_URL"]=c["trunk_url"]
+            if os.getenv("BASALT_DOWNLOAD_TOKEN"):dl["BASALT_DOWNLOAD_TOKEN"]=os.environ["BASALT_DOWNLOAD_TOKEN"]
+            loader=spawn("loader",PY+[str(KEEP/"direct.py"),"--directory",str(directory),"--gen",gen,
+                             "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
+            check(loader.wait()==0,"direct1 failed");del children["loader"]
+            meta=json.loads((directory/"stream_meta.json").read_text());validate_meta(meta,plan,directory,gen)
+            report["direct1"]=meta
+        with stage("engram"):
+            proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
+                       "--hot-backing","memfd","--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
+                       env=env,stdin=subprocess.PIPE)
+            pump(c["engram_url"],proc.stdin)
+            until(hot.is_socket,children,180)
+            rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"])
+            report["engram"]=rec
+        with stage("serve"):
+            cold=lease.receive(hot,c["gen"])
+            env.update({k:os.environ[k] for k in ("BASALT_ENGRAM_SPLIT","BASALT_ENGRAM_PREFIX")})
+            fds=list(map(int,env["BASALT_ENGRAM_SPLIT"].split(":")[:3]))+[int(env["BASALT_ENGRAM_PREFIX"])]
+            try:
+                inherited=fds+[int(env["BASALT_TELEMETRY_TOKEN_FD"])] if env.get("BASALT_TELEMETRY_TOKEN_FD") else fds
+                spawn("serve",service(c,meta,cold,env),env=env,pass_fds=tuple(inherited))
+            finally:
+                for fd in fds:os.close(fd)
+            until(lambda:healthy(c["port"]),children,300)
+        stop.set();monitor.join();samples.append(resources(root))
+        report.update(loaded=True,stage="ready",ready_s=clock()-start,port=c["port"])
+        save();print(json.dumps(dict(loaded=True,port=c["port"],receipt=str(root/"receipt.json"))),flush=True)
+        while True:
+            ensure_alive(children);time.sleep(1)
+    except Exception as exc:
+        report["failure"]=type(exc).__name__;raise
+    finally:
+        stop.set()
+        if monitor.is_alive():monitor.join()
+        for proc in reversed(list(children.values())):
+            if proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        report["loaded"]=False;report["closed_s"]=clock()-start;save()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config",type=Path,required=True)
+    args=parser.parse_args();os.umask(0o077)
+    def shutdown(*_):raise SystemExit(0)
+    signal.signal(signal.SIGTERM,shutdown)
+    run(config(args.config))
+
+
+if __name__=="__main__":
+    main()

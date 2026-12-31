@@ -4,6 +4,7 @@
 #include <cassert>
 #include <sys/mman.h>
 #include <random>
+#include "ngram/split_engram.hpp"
 using namespace basalt::ngram;
 using namespace basalt::models::deepseek41;
 static int segment(const void* b,size_t n){int f=memfd_create("fixture",MFD_CLOEXEC);assert(f>=0 && write(f,b,n)==(ssize_t)n);return f;}
@@ -12,7 +13,8 @@ int main(){
     std::vector<uint32_t> dir(N); std::vector<uint8_t> hot(H*144), cold(((N-H+27)/28)*4096);
     for(int i=0;i<N;++i) dir[i]=i<H?(0x80000000u+i):i-H;
     std::shuffle(dir.begin(),dir.end(),gen); for(auto& x:hot)x=gen(); for(auto& x:cold)x=gen();
-    int d=segment(dir.data(),N*4),h=segment(hot.data(),hot.size());
+    int d=segment(dir.data(),N*4),h=dup(d);
+    assert(h>=0 && write(h,hot.data(),hot.size())==(ssize_t)hot.size());
     FILE* file=tmpfile();assert(file && fwrite(cold.data(),1,cold.size(),file)==cold.size() && !fflush(file));
     int c=dup(fileno(file)); char spec[128]; snprintf(spec,sizeof spec,"%d:%d:%d:%d:%d:4002",d,h,c,N,H);
     setenv("BASALT_ENGRAM_SPLIT",spec,1);setenv("BASALT_ENGRAM_INPLACE","0",1);
@@ -20,6 +22,11 @@ int main(){
     assert(Coalesced::fits((2ull<<30)/144,10ull<<30));
     assert(!Coalesced::fits((2ull<<30)/144+1,10ull<<30));
     assert(!Coalesced::fits(5000000,11ull<<29));
+    split_engram::View view;std::string error;
+    assert(view.bind("/proc/self/fd/"+std::to_string(c),N,320,144,error));
+    assert(view.unified && view.mapped_bytes()==N*4+H*144);
+    assert(view.hot==reinterpret_cast<const uint8_t*>(view.dir)+N*4);
+    view.clear();assert(view.mapped_bytes()==0 && view.fd==-1);
     PleReader r; std::string err; if(!r.open("/proc/self/fd/"+std::to_string(c),320,N,8,0,err,144)){fprintf(stderr,"%s\n",err.c_str());return 2;}
     EngramHashParams p; for(int i=0;i<8192;++i)p.token_map.push_back(i);
     for(int i=0;i<8;++i)p.mult.push_back(gen()|1);

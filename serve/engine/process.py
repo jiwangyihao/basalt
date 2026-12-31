@@ -285,7 +285,15 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
         try:
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            options = {}
+            runtime = env if env is not None else os.environ
+            if runtime.get("BASALT_DIRECT_LAYOUT") == "1" and os.name == "posix":
+                fds = [int(x) for x in runtime["BASALT_ENGRAM_SPLIT"].split(":")[:3]]
+                fds.append(int(runtime["BASALT_ENGRAM_PREFIX"]))
+                if runtime.get("BASALT_TELEMETRY_TOKEN_FD"):
+                    fds.append(int(runtime["BASALT_TELEMETRY_TOKEN_FD"]))
+                options["pass_fds"] = tuple(fds)
+            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, **options,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             with self.slot_cv:

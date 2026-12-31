@@ -1,5 +1,7 @@
 build*/
 /bin/
+/ext/keeper/keeper-standalone
+/ext/keeper/test_mount
 pack/
 logs/
 *.log

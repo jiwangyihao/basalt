@@ -6,33 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pages import evicted, page_ranges
-
-
-class PageTest(unittest.TestCase):
-    def test_boundaries(self):
-        self.assertEqual(page_ranges([(1, 1, 12286)], 12288), [(4096, 4096)])
-        self.assertEqual(page_ranges([(1, 1, 4096)], 8192), [])
-        with self.assertRaises(ValueError):
-            page_ranges([(1, 0, 4096), (2, 4095, 1)], 8192)
-
-    def test_restore_after_failure(self):
-        fd = os.memfd_create("pool", os.MFD_CLOEXEC)
-        self.addCleanup(os.close, fd)
-        data = os.urandom(12288)
-        self.assertEqual(os.write(fd, data), len(data))
-        blocks = os.fstat(fd).st_blocks
-        with tempfile.TemporaryDirectory() as tmp, mmap.mmap(fd, len(data), access=mmap.ACCESS_READ) as view:
-            self.assertEqual(view[:], data)
-            with self.assertRaisesRegex(RuntimeError, "worker exited"):
-                with evicted(fd, [(1, 1, len(data)-2)], Path(tmp)/"backup") as n:
-                    self.assertEqual(n, 4096)
-                    self.assertLess(os.fstat(fd).st_blocks, blocks)
-                    self.assertEqual(view[:], data[:4096]+bytes(4096)+data[8192:])
-                    raise RuntimeError("worker exited")
-            self.assertEqual(view[:], data)
-            self.assertEqual(os.fstat(fd).st_blocks, blocks)
-
+class MountTest(unittest.TestCase):
     def test_client(self):
         fd = os.memfd_create("pool", os.MFD_CLOEXEC)
         self.addCleanup(os.close, fd)

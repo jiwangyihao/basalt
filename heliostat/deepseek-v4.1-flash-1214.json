@@ -41,23 +41,24 @@
   "env": {
     "BASALT_SHARED_POOL_MIB": "6144",
     "BASALT_WAVE_CACHE_MIB": "6144",
-    "PROMOTE_TABLE": "data/experts.tsv",
-    "HOT_EXTRA": "data/hot50",
-    "HOT_EXTRA_PARTS": "5"
+    "BASALT_DIRECT_LAYOUT": "1",
+    "BASALT_NATIVE_HOT50": "1"
   },
   "notes": [
     "Use this profile as the sole M23 production baseline. Supply all external_files as flag/path pairs, including projection editing. Resolve env paths from the deployment root.",
-    "Hot50 requires an active Hot40 split and part0 through part4 in HOT_EXTRA. PROMOTE_TABLE contains expert index, CPU offset and length in bytes.",
+    "Native Hot50 uses one shared directory and row store. Build the compact lease from a unified bitmap. Direct1 loads data/experts.tsv at cold start only.",
     "KV and wave cache share one 6144 MiB pool. Budget 1.5–2.0 GiB separately after peak prefill and decode, excluding workspace and shared pool. Only benchmarks yield under load."
   ],
   "profile": "M23 canonical production configuration",
   "layout": {
+    "keeper_layout": "direct1",
+    "residency_table": "data/experts.tsv",
     "base_gpu_gib": 60,
     "promoted_experts": 1021,
     "promoted_bytes": 12298151424,
     "engram": "Hot50",
-    "base": "Hot40",
-    "extra_parts": 5
+    "hot_rows": 349376260,
+    "hot_storage": "unified"
   },
   "microbenchmark": {
     "post_peak_free_mib": [

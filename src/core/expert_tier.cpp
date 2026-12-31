@@ -1,5 +1,6 @@
 #include <fstream>
 #include "basalt/platform/keeper.hpp"
+#include "basalt/platform/direct_layout.hpp"
 // src/core/expert_tier.cpp - the routed-expert tiers.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
@@ -68,7 +69,6 @@ ExpertTier::~ExpertTier() {
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if ((wave_failed_ || fetch_scratch_used_) && cudaDeviceSynchronize() != cudaSuccess) return;
     finish_timers();
-    if (keeper_promoted_) cudaFree(keeper_promoted_);
     if (s_.shared_pages) shared_close();
     if (cache_buf_) {
         for (auto& slot : cache_slots_) if (slot.recorded && cudaEventSynchronize(slot.done) != cudaSuccess) {
@@ -981,29 +981,12 @@ bool ExpertTier::mount_experts(std::string& err) {
             }
         }
     }
-    if (const char* path = std::getenv("PROMOTE_TABLE")) {
-        std::ifstream input(path);
-        size_t i, off, bytes, total=0;
-        std::vector<size_t> ids;
-        while (input >> i >> off >> bytes) {
-            if (i>=mounted_.size() || ram_idx_[i]<0 || bytes!=blob_bytes_at(i/n_expert_, i%n_expert_) || (!ids.empty() && i<=ids.back())) {
-                err="bad promotion row"; return false;
-            }
-            ids.push_back(i); total+=bytes;
+    const char* abi = std::getenv("BASALT_KEEPER_ABI");
+    if (abi && direct_layout::abi == abi) {
+        if (gpu != direct_layout::gpu_count || mounted_.size() != gpu + direct_layout::cpu_count ||
+            mounted_gpu_bytes_ != direct_layout::gpu || mounted_ram_bytes_ != direct_layout::cpu) {
+            err = "direct1 Keeper expert geometry mismatch"; return false;
         }
-        const bool valid = (ids.size()==881 && total==10549722624ULL) || (ids.size()==1021 && total==12298151424ULL);
-        if (!input.eof() || !valid || cudaMalloc(&keeper_promoted_,total)!=cudaSuccess) {
-            err="promotion allocation or layout failed"; return false;
-        }
-        size_t pos=0;
-        for(auto id:ids) {
-            const auto n=blob_bytes_at(id/n_expert_,id%n_expert_);
-            if(cudaMemcpy(keeper_promoted_+pos,mounted_[id],n,cudaMemcpyHostToDevice)!=cudaSuccess){err="promotion copy";return false;}
-            mounted_[id]=keeper_promoted_+pos; res_[id]=int32_t(id); ram_idx_[id]=-1; pos+=n;
-        }
-        if(cudaDeviceSynchronize()!=cudaSuccess){err="promotion sync";return false;}
-        mounted_gpu_bytes_+=total; mounted_ram_bytes_-=total; gpu+=ids.size();
-        basalt::log::info(s_.area.c_str(), "Resident experts=%zu bytes=%zu", ids.size(), total);
     }
     mounted_gpu_count_ = (int64_t) gpu;
     if (s_.host.ram_only) s_.host.ram_only();

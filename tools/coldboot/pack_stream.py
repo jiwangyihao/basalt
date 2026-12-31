@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Single source stream; no buckets, full permutation or intermediate weight copy."""
-import sys,os,contextlib,time,json,fcntl,argparse,subprocess
+"""Pack a verified Engram stream into one Hot50 memfd and a compact cold table."""
+import argparse, contextlib, fcntl, hashlib, json, os, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
-import tempfile,io
-from split import N,SHA,up,dig,check,segment
-H=276927630;G=1<<30
+from split import N, H, SHA, MIB, check, up, admit, segment, residency
+from lease import hold
+
+
 def syncdir(p):
     fd=os.open(p,os.O_DIRECTORY|os.O_RDONLY)
     try:os.fsync(fd)
@@ -18,133 +20,153 @@ def publish(p,data):
 def room(path,needed):
     fs=os.statvfs(path);check(fs.f_bavail*fs.f_frsize>=needed,"disk safety floor")
 
-def switch(root,gen,expected,record):
-    # Called with the publisher lock held and the new holder live.
-    cur=root/"current";new=root/f"gen-{gen}"
-    check((os.readlink(cur) if cur.is_symlink() else None)==expected and (not cur.exists() or cur.is_symlink()),"stale parent")
-    check(json.loads((new/"verified.json").read_bytes())==record and record["gen"]==gen,"unverified generation")
-    tmp=root/f".switch-{gen}-{os.getpid()}";tmp.symlink_to(new.name);os.replace(tmp,cur);syncdir(root)
 
-MAX=1<<20
-class ProbeUnavailable(RuntimeError):pass
-
-def probe_holder(path,worker,fds,rec,attempts=20):
-    import socket
-    for attempt in range(attempts):
-        check(worker.poll() is None,"holder exited")
-        try:
-            with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as s:
-                s.settimeout(2);s.connect(str(path))
-                msg,got,flags,_=socket.recv_fds(s,128,4)
-                try:
-                    if not msg:raise ConnectionResetError("empty lease")
-                    expected=("%d:%d:%d:%d"%(rec["n"],rec["h"],rec["gen"],rec["mode"])).encode()
-                    check(msg==expected and not flags&(socket.MSG_TRUNC|socket.MSG_CTRUNC) and len(got)==4 and all(os.path.samestat(os.fstat(x),os.fstat(y)) for x,y in zip(got,fds)),"holder receipt")
-                finally:
-                    for fd in got:os.close(fd)
-                return
-        except OSError as e:
-            if attempt:print("WARN probe retry",attempt,e.errno,file=sys.stderr,flush=True)
-            time.sleep(min(.5,.025*(attempt+1)))
-    check(worker.poll() is None,"holder exited")
-    raise ProbeUnavailable(f"unconfirmed holder retained PID={worker.pid}")
-
-def assemble(stack,src,bits,groups,root,gen,pin=None,gpin=None,*,mode="inplace",n=N,h=H,expected=SHA,reserve=8*G,resume=False,fail=lambda _:None):
-    check(mode in ("compact","inplace"),"unknown mode");original=mode=="inplace"
-    start=time.monotonic();check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
+def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=8192*MIB,
+             warm_floor=4096, fail=lambda _:None):
+    start=time.monotonic()
+    check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
     check(len(bits)==(n+7)//8 and (not n%8 or bits[-1]>>(n%8)==0),"mask")
-    check(len(groups)<=4*MAX and len(groups)%4==0,"groups length")
-    ids=np.frombuffer(groups,"<u4");order=np.argsort(ids);keys=ids[order];k=len(ids);mask=np.frombuffer(bits,np.uint8)
-    check(k<=n-h and np.all(keys<n) and np.all(keys[1:]>keys[:-1]) and not ((mask[keys//8]>>(keys%8))&1).any(),"duplicate, hot or out-of-range group")
-    if original:k=0;keys=keys[:0];order=order[:0]
-    size=320+n*144 if original else ((n-h+27)//28)*4096;boundary=n if original else ((n-h-k)//28)*28
-    ident=dict(schema="original481.1" if original else "direct107.1",mode=int(original),gen=gen,source=expected,mask=pin,groups=gpin,n=n,h=h,k=k,size=size)
+    mask=np.frombuffer(bits,np.uint8)
+    counts=np.array([i.bit_count() for i in range(256)],np.uint8)
+    check(sum(int(counts[mask[p:p+MIB]].sum()) for p in range(0,len(mask),MIB))==h,"mask population")
+    ds,hs=up(n*4),up(h*144)
+    size=((n-h+27)//28)*4096
+    before=admit(ds+hs,warm_floor)
     root.mkdir(exist_ok=True)
-    lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY);stack.callback(os.close,lock);fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    out=root/f"gen-{gen}";cold=out/"cold.bin";mark=out/"building.json";ok=out/"verified.json"
-    reopen=resume and ok.exists()
-    if resume:
-        check(json.loads(mark.read_bytes())==ident and cold.stat().st_size<=size,"resume identity")
-        if hasattr(src,"fileno") and not isinstance(src,io.BytesIO):check(not os.path.samestat(os.fstat(src.fileno()),cold.stat()),"source alias")
-        room(root,size-cold.stat().st_size+reserve+8192)
-    else:
-        room(root,size+reserve+8192);out.mkdir();syncdir(root);publish(mark,ident)
-    df,dm=segment(stack,"directory",up(n*4));hf,hm=segment(stack,"hot",up(h*144));pf,pm=segment(stack,"prefix",4096)
-    d=np.ndarray((n,),"<u4",buffer=dm);hot=np.ndarray((h,144),np.uint8,buffer=hm);sparse=np.empty((k,144),np.uint8)
+    lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY)
+    stack.callback(os.close,lock)
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    room(root,size+reserve+8192)
+    out=root/f"gen-{gen}"; cold=out/"cold.bin"; ok=out/"verified.json"
+    out.mkdir()
+    def discard_partial():
+        if not ok.exists():
+            cold.unlink(missing_ok=True)
+            out.rmdir()
+            syncdir(root)
+    stack.callback(discard_partial)
+    df,dm=segment(stack,"native-hot50",ds+hs)
+    hf=os.dup(df);stack.callback(os.close,hf)
+    pf,pm=segment(stack,"prefix",4096)
+    d=np.ndarray((n,),"<u4",buffer=dm)
+    hot=np.ndarray((h,144),np.uint8,buffer=dm,offset=ds)
+    digest=hashlib.sha256()
     read_seconds=0.0
-    def take(count):
+    def take(buf):
         nonlocal read_seconds
-        t=time.monotonic();v=src.read(count);read_seconds+=time.monotonic()-t;check(len(v)==count,"truncated source");return v
-    head=take(320);check(head[:4]==b"GGUF","magic");pm[:320]=head;tail=b"";i=j=0
-    check(not reopen or cold.stat().st_size==size,"truncated verified generation")
-    with cold.open("r+b" if resume else "x+b") as dst:
-        remaining=os.fstat(dst.fileno()).st_size
-        def emit(data):
-            nonlocal remaining,tail
-            if original:
-                keep=min(remaining,len(data));remaining-=keep
-                if keep:check(dst.read(keep)==data[:keep],"existing prefix mismatch")
-                if keep<len(data):check(dst.write(data[keep:])==len(data)-keep,"short write")
-                return
-            buf=tail+data;count=len(buf)//4032;tail=buf[count*4032:]
+        start=time.monotonic()
+        view=memoryview(buf)
+        readinto=getattr(src,"readinto",None)
+        while view:
+            if readinto is not None:
+                count=readinto(view)
+            else:
+                part=src.read(len(view))
+                count=len(part)
+                view[:count]=part
+            check(count and 0<count<=len(view),"truncated source")
+            view=view[count:]
+        read_seconds+=time.monotonic()-start
+        digest.update(buf)
+
+    block=65536
+    buffers=[bytearray(min(n,block)*144) for _ in range(2)]
+    pages=np.zeros(((min(n,block)+27)//28,4096),np.uint8)
+    staging=np.empty((min(n,block)+28,144),np.uint8)
+    i=j=tail=0
+    with cold.open("x+b") as dst:
+        def write(data):
+            view=memoryview(data).cast("B")
+            check(dst.write(view)==len(view),"short write")
+
+        def emit(rows, indices=None):
+            nonlocal tail
+            count=len(rows) if indices is None else len(indices)
             if not count:return
-            pages=np.zeros((count,4096),np.uint8);pages[:,:4032]=np.frombuffer(buf,np.uint8,count=count*4032).reshape(count,4032);v=pages.tobytes()
-            keep=min(remaining,len(v));remaining-=keep
-            if keep:check(dst.read(keep)==v[:keep],"existing prefix mismatch")
-            if keep<len(v):check(dst.write(v[keep:])==len(v)-keep,"short write")
-        if original:emit(head)
-        for r in range(0,n,65536):
-            e=min(r+65536,n);raw=take((e-r)*144);rows=np.frombuffer(raw,np.uint8).reshape(-1,144)
-            a=np.unpackbits(mask[r//8:(e+7)//8],bitorder="little")[:e-r].astype(bool);x=int(a.sum());check(i+x<=h,"hot overflow")
-            lo,hi=np.searchsorted(keys,[r,e]);local=keys[lo:hi]-r;slots=order[lo:hi];plain=~a;plain[local]=False;y=int(plain.sum())
-            v=d[r:e];v[a]=np.arange(i,i+x,dtype="<u4")|0x80000000;hot[i:i+x]=rows[a]
-            v[local]=boundary+slots;sparse[slots]=rows[local]
-            seq=np.arange(j,j+y,dtype="<u4");seq[seq>=boundary]+=k;v[plain]=seq;emit(raw if original else rows[plain].tobytes());i+=x;j+=y
-            if r%(65536*64)==0:dst.flush();os.fdatasync(dst.fileno());room(root,reserve);fail(r)
-        check(i==h and j+k==n-h and not src.read(1),"source length or row count")
-        leftover=tail;tail=b""
-        for r in range(0,k,65536):emit(sparse[r:r+65536].tobytes())
-        emit(leftover)
-        if tail:emit(bytes(4032-len(tail)))
-        check(not remaining and dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
+            end=tail+count
+            if indices is None:
+                staging[tail:end]=rows
+            else:
+                np.take(rows,indices,axis=0,out=staging[tail:end],mode="clip")
+            full,tail=divmod(end,28)
+            if full:
+                pages[:full,:4032]=staging[:full*28].reshape(full,4032)
+                write(pages[:full])
+                if tail:staging[:tail]=staging[full*28:end]
+
+        def split_block(r,e,raw):
+            nonlocal i,j
+            rows=np.frombuffer(raw,np.uint8).reshape(-1,144)
+            flags=np.unpackbits(mask[r//8:(e+7)//8],bitorder="little")[:e-r]
+            hot_ids=np.flatnonzero(flags)
+            x=len(hot_ids);check(i+x<=h,"hot overflow")
+            directory=d[r:e]
+            directory[hot_ids]=np.arange(i,i+x,dtype="<u4")|0x80000000
+            if x:np.take(rows,hot_ids,axis=0,out=hot[i:i+x],mode="clip")
+            plain=np.flatnonzero(flags==0)
+            y=len(plain);seq=np.arange(j,j+y,dtype="<u4")
+            directory[plain]=seq
+            emit(rows,plain)
+            i+=x;j+=y
+            if r%(block*64)==0:
+                dst.flush()
+                admit(ds+hs-(e*4+i*144),warm_floor)
+                room(root,max(0,size-dst.tell())+reserve);fail(r)
+
+        head=bytearray(320);take(head);check(head[:4]==b"GGUF","magic");pm[:320]=head
+        # Only the producer touches src. A single ordered consumer owns the output
+        # and its partial page; join before the producer reuses either buffer.
+        with ThreadPoolExecutor(max_workers=1) as writer:
+            pending=None
+            for index,r in enumerate(range(0,n,block)):
+                e=min(n,r+block)
+                raw=memoryview(buffers[index%2])[:(e-r)*144]
+                take(raw)
+                if pending is not None:pending.result()
+                pending=writer.submit(split_block,r,e,raw)
+            pending.result()
+        check(i==h and j==n-h and src.read(1)==b"","source length or row count")
+        check(digest.hexdigest()==expected,"source SHA256 mismatch")
+        if tail:emit(np.zeros((28-tail,144),np.uint8))
+        check(dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
         C=os.dup(dst.fileno());stack.callback(os.close,C)
-    del sparse,v,d,hot;write_done=time.monotonic();check(not any(dm[n*4:]) and not any(hm[h*144:]),"padding")
-    record=dict(**ident,read_block_s=read_seconds,stream_s=write_done-start)
-    dm.close();hm.close();pm.close()
-    D,B,P=df,hf,pf;record["total_s"]=time.monotonic()-start
-    if reopen:
-        saved=json.loads(ok.read_bytes());check(all(saved[key]==record[key] for key in record if not key.endswith("_s")),"receipt mismatch");record=saved
-    else:publish(ok,record)
-    return record,dict(BASALT_ENGRAM_INPLACE=str(int(original)),BASALT_ENGRAM_SPLIT=f"{D}:{B}:{C}:{n}:{h}:{gen}",BASALT_ENGRAM_PREFIX=str(P)),(D,B,C,P)
-if __name__=="__main__":
-    a=argparse.ArgumentParser();a.add_argument("source");a.add_argument("mask",type=Path);a.add_argument("root",type=Path);a.add_argument("--groups",type=Path);a.add_argument("--groups-sha");a.add_argument("--mask-sha");a.add_argument("--gen",required=True,type=int);a.add_argument("--resume",action="store_true");a.add_argument("--hold",type=Path);a.add_argument("--switch-from")
-    a.add_argument("--mode",choices=("inplace","compact"),default="inplace")
-    v=a.parse_args();check(not v.switch_from or v.hold,"switch requires holder")
+
+    del d,hot
+    write_done=time.monotonic()
+    resident=residency(dm)
+    check(resident==ds+hs,"memfd is not fully resident")
+    after=admit(0,warm_floor)
+    dm.close();pm.close()
+    record=dict(schema="native-hot50",gen=gen,n=n,h=h,mode=0,size=size,cold_bytes=size,
+                hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
+                directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
+                available_before=before,available_after=after,source=digest.hexdigest(),
+                sha256=digest.hexdigest(),mask_sha256=hashlib.sha256(bits).hexdigest(),
+                read_block_s=read_seconds,stream_s=write_done-start,total_s=time.monotonic()-start)
+    publish(ok,record);syncdir(root)
+    return record,dict(BASALT_ENGRAM_SPLIT=f"{df}:{hf}:{C}:{n}:{h}:{gen}",
+                       BASALT_ENGRAM_PREFIX=str(pf)),(df,hf,C,pf)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source",choices=["-"])
+    parser.add_argument("mask",type=Path)
+    parser.add_argument("root",type=Path)
+    parser.add_argument("--hot-backing",choices=["memfd"],default="memfd")
+    parser.add_argument("--gen",type=int,required=True)
+    parser.add_argument("--hold",type=Path,required=True)
+    parser.add_argument("--reserve-mib",type=int,default=8192)
+    parser.add_argument("--warm-floor-mib",type=int,default=4096)
+    args=parser.parse_args()
+    check(not os.path.lexists(args.hold),"fresh socket required")
     with contextlib.ExitStack() as st:
-        src=sys.stdin.buffer if v.source=="-" else st.enter_context(open(v.source,"rb"))
-        rec,env,fds=assemble(st,src,v.mask.read_bytes(),v.groups.read_bytes() if v.groups else b"",v.root,v.gen,v.mask_sha,v.groups_sha,mode=v.mode,resume=v.resume);print(json.dumps(rec),flush=True)
-        if v.hold:
-            import socket,time
-            check(not os.path.lexists(v.hold),"fresh socket required")
-            worker=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("lease.py")),"hold",str(v.hold)],env=dict(os.environ,**env),pass_fds=fds)
-            switched=False;preserve=False
-            try:
-                try:probe_holder(v.hold,worker,fds,rec)
-                except ProbeUnavailable:
-                    preserve=True;raise
-                if v.switch_from:
-                    switch(v.root,v.gen,None if v.switch_from=="none" else v.switch_from,rec);switched=True
-                st.close()
-                check(worker.wait()==0,"holder failed")
-            finally:
-                if not preserve and worker.poll() is None:worker.terminate();worker.wait()
-                if switched:
-                    lock=os.open(v.root,os.O_RDONLY|os.O_DIRECTORY)
-                    try:
-                        fcntl.flock(lock,fcntl.LOCK_EX);cur=v.root/"current"
-                        if cur.is_symlink() and os.readlink(cur)==f"gen-{v.gen}":
-                            if v.switch_from=="none":cur.unlink()
-                            else:
-                                link=v.root/f".rollback-{os.getpid()}";link.symlink_to(v.switch_from);os.replace(link,cur)
-                            syncdir(v.root)
-                    finally:os.close(lock)
+        record,env,_=assemble(st,sys.stdin.buffer,args.mask.read_bytes(),args.root,args.gen,
+                              reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
+        print(json.dumps(record),flush=True)
+        os.environ.update(env)
+        hold(args.hold)
+
+
+if __name__=="__main__":
+    main()
