@@ -11,7 +11,6 @@
 
 #include "basalt/platform/keeper_check.hpp"
 #include "basalt/platform/keeper.hpp"
-#include "basalt/platform/finished.hpp"
 #include <charconv>
 #include <string_view>
 #include <memory>
@@ -24,8 +23,6 @@ namespace cli = basalt::program::cli;
 
 int run(int argc, char** argv) {
     const std::string_view mode = argc > 1 ? argv[1] : "";
-    if (mode == "--keeper-finished-check" || mode == "--keeper-finished-hold")
-        return argc == 2 ? platform::keeper::finished_check(mode == "--keeper-finished-hold") : 2;
     if (mode == "--keeper-check" || mode == "--keeper-hold") {
         auto decimal = [](std::string_view text, uint64_t& out) {
             const auto end = text.data() + text.size();

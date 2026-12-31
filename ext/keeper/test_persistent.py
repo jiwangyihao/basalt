@@ -10,7 +10,7 @@ import unittest
 
 
 EXE = Path(__file__).resolve().with_name("keeper-standalone")
-ABI = "host-fixture"
+from direct import ABI
 GEN = "test"
 IDENTITY = f"{ABI} {GEN}"
 BLOCK = 1024 * 1024 + 13
@@ -19,16 +19,25 @@ COUNT = 8
 
 def frame(offset, data, pool="cpu"):
     digest = hashlib.sha256(data).hexdigest()
-    return f"WRITE {IDENTITY} {pool} {offset} {len(data)} {digest}\n".encode()
+    return f"WRITE1 {IDENTITY} {pool} {offset} {len(data)} {digest}\n".encode()
 
+
+POOLS = ["gpu:gpu:16", f"cpu:host:{COUNT*BLOCK}", "shared:file:32"]
 
 class Persistent(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(build.cleanup)
+        cls.fixture = Path(build.name) / "keeper-test"
+        subprocess.run(["g++", "-x", "c++", "-std=c++17", "-O2", "-DKEEPER_DIRECT_TEST",
+                        EXE.with_name("keeper.cu"), "-l:libcrypto.so.3", "-o", cls.fixture], check=True)
+
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(tmp.cleanup)
-        self.path = str(Path(tmp.name) / "s")
-        self.proc = subprocess.Popen([EXE, self.path, ABI, GEN, "cpu",
-                                      f"cpu:host:{COUNT*BLOCK}", "aux:host:16"],
+        self.path = os.path.relpath(Path(tmp.name) / "s")
+        self.proc = subprocess.Popen([self.fixture, self.path, ABI, GEN, "cuda", *POOLS],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.close_server)
         self.assertEqual(self.proc.stdout.readline(), f"READY {IDENTITY}\n".encode())
@@ -61,13 +70,14 @@ class Persistent(unittest.TestCase):
 
     def mount(self, pool, expected):
         with self.connect() as s:
-            line = f"MOUNT {IDENTITY} {pool}".encode()
+            line = f"MOUNT1 {IDENTITY} {pool}".encode()
             s.sendall(line + b"\n")
             msg, fds, flags, _ = socket.recv_fds(s, 1024, 1)
             try:
                 self.assertEqual(flags, 0)
                 self.assertEqual(len(fds), 1)
-                self.assertEqual(msg, b"OK " + line + f" memfd {len(expected)} {len(expected)}\n".encode())
+                kind = "file" if pool == "shared" else "memfd"
+                self.assertEqual(msg, b"OK " + line + f" {kind} {len(expected)} {len(expected)}\n".encode())
                 self.assertEqual(os.pread(fds[0], len(expected), 0), expected)
             finally:
                 for fd in fds:
@@ -78,7 +88,8 @@ class Persistent(unittest.TestCase):
         # block a different writer or let it overlap a pending interval.
         chunks = [bytes([n+1])*BLOCK for n in range(COUNT)]
         with self.connect() as idle, self.connect() as slow:
-            self.exchange(idle, frame(8, b"abcdefgh", "aux"), b"abcdefgh")
+            self.exchange(idle, frame(8, b"abcdefgh", "gpu"), b"abcdefgh")
+            self.exchange(idle, frame(0, bytes(32), "shared"), bytes(32))
             line = frame(0, chunks[0])
             slow.sendall(line[:3])
             slow.sendall(line[3:] + chunks[0][:23])
@@ -89,20 +100,21 @@ class Persistent(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(3) as pool:
                 list(pool.map(sender, [(7, 3, 1), (4, 2), (5, 6)]))
             self.reject(frame(1, b"z"), b"overlap")
-            self.reject(f"SEAL {IDENTITY}\n".encode(), b"incomplete")
+            self.reject(f"SEAL1 {IDENTITY}\n".encode(), b"incomplete")
             self.exchange(slow, b"", chunks[0][23:], b"OK " + line)
-            self.exchange(idle, frame(0, b"01234567", "aux"), b"01234567")
-            self.reject(frame(8, b"x", "aux"), b"overlap")
+            self.exchange(idle, frame(0, b"01234567", "gpu"), b"01234567")
+            self.reject(frame(8, b"x", "gpu"), b"overlap")
             with self.connect() as s:
-                self.exchange(s, f"SEAL {IDENTITY}\n".encode())
+                self.exchange(s, f"SEAL1 {IDENTITY}\n".encode())
             self.exchange(idle, frame(0, b"x"), expected=b"ERR sealed\n")
         self.mount("cpu", b"".join(chunks))
-        self.mount("aux", b"01234567abcdefgh")
+        self.mount("gpu", b"01234567abcdefgh")
+        self.mount("shared", bytes(32))
 
     def test_rollback_and_protocol_errors(self):
         data = b"a"*BLOCK
-        self.reject(f"MOUNT {IDENTITY} cpu\n".encode(), b"unsealed")
-        self.reject(b"SEAL wrong identity\n", b"identity")
+        self.reject(f"MOUNT1 {IDENTITY} cpu\n".encode(), b"unsealed")
+        self.reject(b"SEAL1 wrong identity\n", b"identity")
         self.reject(frame(COUNT*BLOCK, b"a"), b"bounds")
         self.reject(frame(0, data), b"checksum", b"b"*BLOCK)
         with self.connect() as s:
@@ -113,11 +125,10 @@ class Persistent(unittest.TestCase):
             self.exchange(s, frame(0, data), data)
             self.exchange(s, frame(BLOCK, data), data)
         self.reject(b"a"*1024, b"header")
-        self.reject(f"SEAL {IDENTITY}\n".encode(), b"incomplete")
+        self.reject(f"SEAL1 {IDENTITY}\n".encode(), b"incomplete")
 
     def test_production_identity_cannot_use_cpu_fixture(self):
-        from direct import ABI as production
-        p = subprocess.run([EXE, self.path+"2", production, GEN, "cpu", "cpu:host:16"],
+        p = subprocess.run([EXE, self.path+"2", ABI, GEN, "cuda", *POOLS],
                            capture_output=True, timeout=3)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn(b"direct1-layout", p.stderr)

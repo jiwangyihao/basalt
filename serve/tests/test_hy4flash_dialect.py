@@ -2,6 +2,7 @@
 switches mapped to the template's, the reply parsed into reasoning, content and tool calls, and the model's place in
 the registry, the config and the idle sleep. Text only: no engine, no pack."""
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 OFFICIAL = (FIXTURES / "hy4_flash_chat_template.jinja").read_text(encoding="utf-8")
 GOLDEN = json.loads((FIXTURES / "hy4_flash_golden.json").read_text(encoding="utf-8"))
 PACK_SUFFIX = ":6124c78e"
-TEST_PACK = Path("/mnt/nvme/models/Hy4-flash-Q4_K_M-test.basalt")
+TEST_PACK = Path(os.environ.get("BASALT_HY4_TEST_PACK", "models/Hy4-flash-Q4_K_M-test.basalt"))
 
 
 def pack_template() -> str:

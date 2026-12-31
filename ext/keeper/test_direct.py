@@ -1,6 +1,8 @@
 """Offline: python3 -B ext/keeper/test_direct.py."""
 import copy
 import hashlib
+import json
+import sys
 import os
 from pathlib import Path
 import socket
@@ -10,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import direct
-import direct_stream as legacy
+import direct_stream as stream
 
 
 class Direct(unittest.TestCase):
@@ -23,10 +25,9 @@ class Direct(unittest.TestCase):
         here = Path(__file__).resolve().parent
         subprocess.run(["g++", "-std=c++20", "-O2", "-I", str(here.parents[1]/"include"),
                         str(here / "test_direct.cpp"), "-ldl", "-o", str(cls.reader)], check=True)
-        cls.base, cls.manifest = legacy.build_h2v2_route()
-        cls.stream = direct.loader()
-        cls.route, cls.fixed = cls.stream.build_h2v2_route()
-        cls.mapping = cls.route.mapping(direct.ABI, "test", legacy.LOGICAL).encode()
+        cls.manifest, cls.layout, cls.sections = stream.source_records()
+        cls.route, cls.fixed = stream.build_direct_route()
+        cls.mapping = cls.route.mapping(direct.ABI, "test", stream.LOGICAL).encode()
 
     def test_offsets_and_ledger(self):
         hot = {int(line.split()[0]) for line in direct.TABLE.read_bytes().splitlines()}
@@ -37,39 +38,53 @@ class Direct(unittest.TestCase):
             self.assertEqual(new[6], ends[new[5]])
             ends[new[5]] += new[4]
         self.assertEqual(ends, dict(cpu=120193402368, gpu=76716943872))
-        self.assertEqual(sum(self.route.pools.values()), sum(self.base.pools.values()))
-        self.assertEqual(self.route.layout, self.base.layout)
-        self.assertEqual(self.route.starts, self.base.starts)
-        self.assertEqual(self.route.shared, self.base.shared)
-        self.assertEqual(self.route.zero, self.base.zero)
+        self.assertEqual(self.route.pools["shared"], 19200646767)
+        self.assertEqual(self.route.layout, self.layout)
+        self.assertEqual(self.route.geom, self.manifest["geometry"])
+        self.assertEqual(self.route.pin, "9eaccd8ef741efde69795214e90ef5594f4cb8770bd15bd1324ffd178066a659")
+
+    def test_direct_plan(self):
+        plan = json.loads(subprocess.check_output(
+            [sys.executable, "-ISB", direct.__file__, "--plan-only"], cwd=self.root, env={}))
+        self.assertEqual(plan["abi"], direct.ABI)
+        self.assertEqual(plan["source_pin"], self.route.pin)
+        self.assertEqual(plan["coalesced_batches"], 10319)
+        self.assertEqual(plan["keeper_args_shared_file"], [
+            "gpu:gpu:76716943872", "cpu:host:120193402368", "shared:file:19200646767"])
+        with self.assertRaises(ValueError):
+            self.route.mapping("invalid", "test", stream.LOGICAL)
 
     def test_stream_batches(self):
-        batches = self.stream.build_expert_batches(self.fixed["records"])
+        batches = stream.build_expert_batches(self.fixed["records"])
         totals = {"cpu": 0, "gpu": 0}
         for batch in batches:
             self.assertEqual(batch["dst_off"], totals[batch["pool"]])
             totals[batch["pool"]] += batch["size"]
         self.assertEqual(totals, {k: self.route.pools[k] for k in totals})
         self.assertEqual(sum(b["count"] for b in batches), 15360)
-        self.assertEqual(legacy.ABI, "k1124")
-        client = self.stream.Keeper("unused", direct.ABI, "test")
+        self.assertEqual(stream.ABI, "direct1-" + direct.TABLE_PIN)
+        with self.assertRaises(ValueError):
+            stream.Keeper("unused", "invalid", "test")
+        client = stream.Keeper("unused", direct.ABI, "test")
         with patch.object(client, "request") as request:
             client.write("gpu", 16, b"data")
             client.seal()
-            self.assertEqual([c.args[0].split()[0] for c in request.call_args_list], ["WRITE1", "SEAL1"])
+            self.assertEqual([c.args for c in request.call_args_list], [
+                (f"WRITE1 {direct.ABI} test gpu 16 4 {stream.sha(b'data')}", b"data"),
+                (f"SEAL1 {direct.ABI} test",)])
 
     def test_bad_table(self):
         table = self.root / "wrong.tsv"
         table.write_bytes(direct.TABLE.read_bytes()[1:])
         with self.assertRaisesRegex(ValueError, "table"):
-            direct.place(self.base, self.manifest, table)
+            stream.build_direct_route(table)
 
     def test_wrong_source(self):
         for field in (0, 3, 4, 6):
             bad = copy.deepcopy(self.manifest)
             bad["records"][29][field] += 16
             with self.assertRaises(ValueError):
-                direct.place(self.base, bad)
+                stream.place(bad, self.layout, self.sections)
 
     def env(self, data):
         path = self.root / "map"
@@ -86,10 +101,9 @@ class Direct(unittest.TestCase):
             for data, changes in [(swapped, {}),
                                   (self.mapping, {"BASALT_KEEPER_MAP_SHA256":"0"*64}),
                                   (self.mapping, {"BASALT_KEEPER_GEN":"other"}),
-                                  (self.base.mapping(legacy.ABI, "test", legacy.LOGICAL).encode(),
-                                   {"BASALT_KEEPER_ABI": legacy.ABI})]:
+                                  (self.mapping, {"BASALT_KEEPER_ABI": "invalid"})]:
                 env = self.env(data) | changes | {"BASALT_KEEPER_SOCKET":str(self.root / "reject")}
-                p = subprocess.run([self.reader, legacy.LOGICAL, "read"], env=env, timeout=4)
+                p = subprocess.run([self.reader, stream.LOGICAL, "read"], env=env, timeout=4)
                 self.assertEqual(p.returncode, 2)
                 with self.assertRaises(BlockingIOError): srv.accept()
 
@@ -98,9 +112,9 @@ class Direct(unittest.TestCase):
             env = self.env(self.mapping)
             del env[key]
             with self.subTest(key=key):
-                result = subprocess.run([self.reader, legacy.LOGICAL, "read"], env=env, timeout=4)
+                result = subprocess.run([self.reader, stream.LOGICAL, "read"], env=env, timeout=4)
                 self.assertEqual(result.returncode, 2)
-        result = subprocess.run([self.reader, legacy.LOGICAL, "read"],
+        result = subprocess.run([self.reader, stream.LOGICAL, "read"],
                                 env={"BASALT_DIRECT_LAYOUT": "1"}, timeout=4)
         self.assertEqual(result.returncode, 2)
 
@@ -119,7 +133,7 @@ class Direct(unittest.TestCase):
         with socket.socket(socket.AF_UNIX) as srv:
             srv.bind(env["BASALT_KEEPER_SOCKET"]); srv.listen(); srv.settimeout(4)
             for action in ("crash", "restart", "upgrade"):
-                with subprocess.Popen([self.reader, legacy.LOGICAL, action], env=env, stdin=subprocess.PIPE) as proc:
+                with subprocess.Popen([self.reader, stream.LOGICAL, action], env=env, stdin=subprocess.PIPE) as proc:
                     pools = set()
                     for _ in range(3):
                         with srv.accept()[0] as conn:

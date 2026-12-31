@@ -1,8 +1,6 @@
 #include "basalt/platform/keeper.hpp"
 #include "basalt/platform/direct_layout.hpp"
 #include "basalt/platform/keeper_check.hpp"
-#include "basalt/platform/finished.hpp"
-#include <charconv>
 #include <cstdio>
 #include <algorithm>
 #include <cstdlib>
@@ -76,8 +74,8 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
     if (sock.n < 0 || connect(sock.n, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) return false;
     timeval timeout{10, 0};
     if (setsockopt(sock.n, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) return false;
-    const bool direct = key.substr(0, key.find(' ')) == direct_layout::abi;
-    std::string req = (direct ? "MOUNT1 " : "MOUNT ") + key + " " + name + "\n";
+    if (key.substr(0, key.find(' ')) != direct_layout::abi) return false;
+    std::string req = "MOUNT1 " + key + " " + name + "\n";
     if (send(sock.n, req.data(), req.size(), MSG_NOSIGNAL) != ssize_t(req.size())) return false;
     char buf[1024]; alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int))]{};
     iovec io{buf, sizeof(buf)}; msghdr m{}; m.msg_iov = &io; m.msg_iovlen = 1;
@@ -97,12 +95,10 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
     if (!reply.starts_with(prefix) || reply.back() != 10) return false;
     std::istringstream in(reply.substr(prefix.size())); std::string kind, extra; uint64_t mapped;
     if (!(in >> kind >> p.bytes >> mapped) || (in >> extra) || !p.bytes || mapped < p.bytes || mapped > INT64_MAX) return false;
-    if (direct) {
-        if (name == "gpu") { if (p.bytes != direct_layout::gpu) return false; }
-        else if (name == "cpu") { if (p.bytes != direct_layout::cpu || kind != "memfd") return false; }
-        else if (name != "shared" || p.bytes != direct_layout::shared || kind != "file") return false;
-    }
-    const bool on_device = name == "gpu" || name == "finished";
+    if (name == "gpu") { if (p.bytes != direct_layout::gpu) return false; }
+    else if (name == "cpu") { if (p.bytes != direct_layout::cpu || kind != "memfd") return false; }
+    else if (name != "shared" || p.bytes != direct_layout::shared || kind != "file") return false;
+    const bool on_device = name == "gpu";
     if (kind == "cuda") return !offline && on_device && gpu_map(fd.n, mapped, p);
 #ifndef KEEPER_CPU_PROBE
     if (on_device && !offline) return false;
@@ -145,11 +141,8 @@ struct Generation {
         std::string raw((std::istreambuf_iterator<char>(file)), {});
         std::istringstream input(raw);
         const std::string abi = env("BASALT_KEEPER_ABI");
-        const bool direct = abi == direct_layout::abi;
-        if (abi.starts_with("direct") && !direct) return;
-        if (direct != (std::getenv("BASALT_DIRECT_LAYOUT") != nullptr)) return;
-        if (direct && std::string(env("BASALT_DIRECT_LAYOUT")) != "1") return;
-        if (direct) {
+        if (abi != direct_layout::abi || std::string(env("BASALT_DIRECT_LAYOUT")) != "1") return;
+        {
             std::string digest;
             const auto body = raw.find(10);
             if (body == std::string::npos ||
@@ -240,123 +233,10 @@ int check(const std::string& path, uint64_t off, uint64_t bytes, bool hold) {
     return std::ferror(stdin) ? 4 : 0;
 }
 
-namespace {
-template<class T> bool numbers(const std::string& text, std::vector<T>& out) {
-    size_t begin = 0;
-    while (begin < text.size()) {
-        size_t end = text.find(char(44), begin);
-        if (end == std::string::npos) end = text.size();
-        T value{};
-        const auto res = std::from_chars(text.data()+begin, text.data()+end, value);
-        if (res.ec != std::errc{} || res.ptr != text.data()+end) return false;
-        out.push_back(value);
-        if (end == text.size()) return true;
-        begin = end+1;
-    }
-    return false;
-}
-
-bool geometry(const Weight& w) {
-    if (w.shape.empty() || w.shape.size() > 4 || !w.bytes || !w.source_bytes || w.source_offset > INT64_MAX ||
-        w.source_bytes > INT64_MAX - w.source_offset || w.source_type < 0 || w.source_type > 255) return false;
-    uint64_t elements = 1;
-    for (auto v : w.shape) {
-        if (!v || v > INT64_MAX / elements) return false;
-        elements *= v;
-    }
-    if (w.source_type == 0 && (w.source_bytes % 4 || elements != w.source_bytes/4)) return false;
-    if (w.source_type == 30 && (w.source_bytes % 2 || elements != w.source_bytes/2)) return false;
-    if (w.source_type == 39 && (w.shape[0] % 32 || w.source_bytes != elements/32*17)) return false;
-    if (w.kind == "dense") {
-        if (!w.rows.empty() || w.pad || w.name == "token_embd.weight" || w.name == "per_layer_token_embd.weight") return false;
-        if (w.source_type == w.type) return w.source_bytes == w.bytes;
-        return w.name.ends_with(".ffn_gate_inp.weight") && w.source_type == 0 && w.type == 30 && w.source_bytes/2 == w.bytes;
-    }
-    if (w.kind != "dspark" || w.source_type != w.type || w.pad != (w.type == 39 ? 16u : 0u)) return false;
-    if (w.rows.empty()) return w.source_bytes == w.bytes;
-    if (w.shape.back() != 128 || w.source_bytes % 128 || w.rows.size() > 128) return false;
-    int last = -1;
-    for (int i : w.rows) { if (i <= last || i >= 128) return false; last = i; }
-    return w.bytes == w.source_bytes / 128 * w.rows.size();
-}
-
-struct Finished {
-    struct Entry { Weight spec; uint64_t offset; bool used = false; };
-    Pool pool;
-    std::map<std::pair<std::string,std::string>, Entry> weights;
-    std::string digest;
-    bool valid = false;
-    explicit Finished(bool offline) {
-        std::ifstream input(env("BASALT_KEEPER_FINISHED"));
-        std::string line, version, abi, generation, map_sha, extra; uint64_t bytes;
-        if (!std::getline(input, line)) return;
-        std::istringstream header(line);
-        if (!(header >> version >> abi >> generation >> map_sha >> bytes >> digest) || header >> extra ||
-            version != "F1" || abi != env("BASALT_KEEPER_ABI") || generation != env("BASALT_KEEPER_GEN") ||
-            !bytes || bytes > INT64_MAX || (offline && bytes > (64ull << 20))) return;
-        uint64_t cursor = 0;
-        while (std::getline(input, line)) {
-            std::istringstream row(line); Weight w{}; uint64_t off; std::string shape, rows;
-            if (!(row >> w.kind >> w.name >> w.source_type >> w.type >> w.source_offset >> w.source_bytes
-                      >> shape >> rows >> off >> w.bytes >> w.pad) || row >> extra ||
-                !numbers(shape, w.shape) || (rows != "-" && !numbers(rows, w.rows)) || !geometry(w) ||
-                off != (cursor + 255) / 256 * 256 || off >= bytes || w.bytes > bytes-off || w.pad > bytes-off-w.bytes) return;
-            if (!weights.emplace(std::make_pair(w.kind,w.name), Entry{w,off}).second) return;
-            cursor = off + w.bytes + w.pad;
-        }
-        if (!input.eof() || weights.empty() || cursor != bytes ||
-            !mount_pool(abi+" "+generation, "finished", pool, offline) || pool.bytes != bytes || pool.device == offline) return;
-        if (offline) {
-            for (const auto& [id, e] : weights) {
-                const uint64_t end = e.offset + e.spec.bytes;
-                const uint64_t next = std::min(bytes, (end + e.spec.pad + 255) / 256 * 256);
-                if (!std::all_of(pool.base + end, pool.base + next, [](uint8_t b) { return b == 0; })) return;
-            }
-        }
-        valid = true;
-    }
-    const uint8_t* bind(const Weight& expected, int device) {
-        auto it = weights.find({expected.kind,expected.name});
-        if (!valid || device != 0 || it == weights.end() || it->second.used || !(it->second.spec == expected)) return nullptr;
-        it->second.used = true;
-        return pool.base + it->second.offset;
-    }
-};
-Finished& imported() { static Finished f(false); return f; }
-}
-
-bool finished_requested() {
-    static const bool on = std::getenv("BASALT_KEEPER_FINISHED");
-    return on;
-}
-bool finished_open(std::string& err) {
-    if (gen().valid && imported().valid) return true;
-    err = "Keeper: invalid finished layout or device mount"; return false;
-}
-const uint8_t* finished_span(const Weight& expected, int device, std::string& err) {
-    const auto* ptr = imported().bind(expected,device);
-    if (!ptr) err = "Keeper: missing, duplicate or incompatible finished tensor " + expected.name;
-    return ptr;
-}
-bool finished_complete(std::string& err) {
-    for (const auto& [id,entry] : imported().weights) {
-        if (!entry.used) { err = "Keeper: unclaimed finished tensor " + id.second; return false; }
-    }
-    return imported().valid;
-}
-int finished_check(bool hold) {
-    Finished offline(true);
-    if (!offline.valid) return 3;
-    if (std::printf("READY %s\n",offline.digest.c_str()) < 0 || std::fflush(stdout)) return 4;
-    if (hold) while (std::getchar() != EOF) {}
-    return std::ferror(stdin) ? 4 : 0;
-}
-
 bool enabled() {
     static const bool on = std::getenv("BASALT_DIRECT_LAYOUT") || std::getenv("BASALT_KEEPER_MAP") ||
                            std::getenv("BASALT_KEEPER_SOCKET") ||
-                           std::getenv("BASALT_KEEPER_ABI") || std::getenv("BASALT_KEEPER_GEN") ||
-                           finished_requested();
+                           std::getenv("BASALT_KEEPER_ABI") || std::getenv("BASALT_KEEPER_GEN");
     return on;
 }
 bool logical(int fd) { return fd >= first; }

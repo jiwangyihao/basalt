@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Fixed H2-v2 layout and standard-library HTTP/1.1 Range transport."""
+"""Fixed direct1 layout and standard-library HTTP/1.1 Range transport."""
 from __future__ import annotations
 
 import concurrent.futures
+from copy import deepcopy
 import hashlib
 from collections import deque
 from functools import partial
@@ -31,7 +32,11 @@ TIER_FILES = {
     275: "DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt",
     325: "DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt",
 }
-ABI = "k1124"
+TABLE = pathlib.Path(__file__).resolve().parents[2] / "data/experts.tsv"
+TABLE_PIN = "73fbc337430e31b78f8c16ecf8495d967557bf4890f6d183c8fd735a4e18fae9"
+BASE_PIN = "585778780ecf07aa14f51c26951d7e7baaec07f7c9dc7e13e8067308667e0606"
+GPU, CPU, EXTRA = 64418792448, 132491553792, 12298151424
+ABI = "direct1-" + TABLE_PIN
 LOGICAL = "/model/trunk.basalt"
 KMETA_WHITELIST = {
     "meta",
@@ -92,8 +97,8 @@ class Route:
         self.zero = shared, gap
         self.pools = dict(ends, shared=shared+gap)
 
-    def args(self, shared_file=False):
-        kinds = dict(cpu="host", gpu="gpu", shared="file" if shared_file else "host")
+    def args(self):
+        kinds = dict(cpu="host", gpu="gpu", shared="file")
         return [f"{k}:{kinds[k]}:{v}" for k, v in self.pools.items()]
 
     def validate_pools(self, lengths):
@@ -114,6 +119,7 @@ class Route:
         check(ends == lengths and logical == self.summary["trunk"], "incomplete coverage")
 
     def mapping(self, abi, gen, path):
+        check(abi == ABI, "invalid Keeper ABI")
         self.validate_pools(self.pools)
         check(re.fullmatch(r"[!-~]+", path), "bad logical path")
         lines = [f"{abi} {gen}"]
@@ -124,6 +130,7 @@ class Route:
 
 class Keeper:
     def __init__(self, sock, abi, gen):
+        check(abi == ABI, "invalid Keeper ABI")
         check(all(re.fullmatch(r"[A-Za-z0-9_.-]+", v) for v in (abi, gen)), "identity")
         self.sock, self.identity = str(sock), f"{abi} {gen}"
 
@@ -159,20 +166,66 @@ class Keeper:
         check(reader.readline(1024) == b"OK " + wire, "Keeper rejected request")
 
     def write(self, pool, offset, data):
-        self.request(f"WRITE {self.identity} {pool} {offset} {len(data)} {sha(data)}", data)
+        self.request(f"WRITE1 {self.identity} {pool} {offset} {len(data)} {sha(data)}", data)
 
     def seal(self):
-        self.request(f"SEAL {self.identity}")
+        self.request(f"SEAL1 {self.identity}")
 
 
-def build_h2v2_route(gpu_gib=60, hot_q=325, cold_q=275):
-    check((gpu_gib, hot_q, cold_q) == (60, 325, 275), "unsupported source plan")
-    # Frozen layout, geometry, source sections and records. No URLs or model payload.
+def source_records():
+    """Read immutable tier source offsets; they are never a Keeper destination plan."""
     data = pathlib.Path(__file__).with_name("direct_plan.xz").read_bytes()
-    check(sha(data) == PLAN_SHA, "unexpected H2-v2 plan")
+    check(sha(data) == PLAN_SHA, "unexpected source plan")
     manifest, layout, sections = json.loads(lzma.decompress(data))
-    pin = sha(json.dumps(manifest["summary"], sort_keys=True).encode())
-    return Route(manifest, layout.encode(), sections, pin), manifest
+    return manifest, layout.encode(), sections
+
+
+def place(manifest, layout, sections, table=TABLE):
+    """Repack physical destinations only. Never change source tier, source slice or logical order."""
+    check(sha(json.dumps(manifest["summary"], sort_keys=True).encode()) == BASE_PIN, "unexpected base plan")
+    raw = table.read_bytes()
+    check(hashlib.sha256(raw).hexdigest() == TABLE_PIN, "unexpected residency table")
+    promote = {}
+    for line in raw.splitlines():
+        i, pos, n = map(int, line.split())
+        check(i not in promote and 0 <= i < 15360, "expert id")
+        promote[i] = (pos, n)
+    check(len(promote) == 1021, "expert count")
+    result = deepcopy(manifest)
+    records = result["records"]
+    check(len(records) == 15360, "incomplete source")
+    before = dict(cpu=0, gpu=0)
+    after = dict(cpu=0, gpu=0)
+    for i, row in enumerate(records):
+        layer, expert, q, src, n, pool, pos = row
+        check((layer, expert) == divmod(i, 384) and src >= 0 and n > 0 and n % 16 == 0, "expert geometry")
+        check((pool, q) in (("gpu", 325), ("cpu", 275)) and pos == before[pool], "source layout")
+        before[pool] += n
+        if i in promote:
+            check(pool == "cpu" and promote[i] == (pos, n), "promotion offset or length")
+            pool = "gpu"
+        row[5:] = [pool, after[pool]]
+        after[pool] += n
+    check(before == dict(cpu=CPU, gpu=GPU) and after == dict(cpu=CPU-EXTRA, gpu=GPU+EXTRA), "pool sizes")
+    digest = hashlib.sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
+    check(digest == "f8ee0dae5122115d2d960c7e53bc7d7287183a1b827bcf833f283f10b9ceec8c", "source record mismatch")
+    summary = result["summary"]
+    summary.update(after, kind="direct1", gpu_experts=5363, cpu_experts=9997, base_gpu_bytes=GPU,
+                   table_sha256=TABLE_PIN, records_sha256=digest, promoted_bytes=EXTRA, base_pin=BASE_PIN)
+    summary.pop("gpu_cap_gib")
+    counts = [sum(r[5] == "gpu" for r in records[j:j+384]) for j in range(0, 15360, 384)]
+    summary.update(per_layer_gpu_min=min(counts), per_layer_gpu_max=max(counts))
+    pin = hashlib.sha256(json.dumps(summary, sort_keys=True).encode()).hexdigest()
+    route = Route(result, layout, sections, pin)
+    route.validate_pools(route.pools)
+    body = route.mapping(ABI, "check", LOGICAL).split(chr(10), 1)[1]
+    check(sha(body.encode()) == "d5f126d806c0a3d94227e3dbb481c06f80e191e3651758a449cfd1d1a5691dde",
+          "physical map mismatch")
+    return route, result
+
+
+def build_direct_route(table=TABLE):
+    return place(*source_records(), table)
 
 
 def build_expert_batches(records: list[list[Any]], max_chunk: int = MAX) -> list[dict[str, Any]]:
@@ -277,20 +330,18 @@ def transfer(keeper, progress, job):
     return data
 
 
-def stream_h2v2(
+def stream_direct(
     *,
     sock: pathlib.Path,
     gen: str,
     map_out: pathlib.Path,
     view_out: pathlib.Path,
     meta_out: pathlib.Path,
-    gpu_gib: int,
-    hot_q: int,
-    cold_q: int,
+    table: pathlib.Path = TABLE,
     workers: int,
     plan_only: bool,
 ) -> dict[str, Any]:
-    route, manifest = build_h2v2_route(gpu_gib=gpu_gib, hot_q=hot_q, cold_q=cold_q)
+    route, manifest = build_direct_route(table)
     records = manifest["records"]
     exp_batches = build_expert_batches(records, max_chunk=MAX)
 
@@ -298,14 +349,14 @@ def stream_h2v2(
         return {
             "summary": route.summary,
             "pools": route.pools,
-            "keeper_args_shared_file": route.args(shared_file=True),
+            "keeper_args_shared_file": route.args(),
             "coalesced_batches": len(exp_batches),
             "source_pin": route.pin,
         }
 
     t0 = time.monotonic()
     print(
-        f"[H2V2_STREAM] summary={json.dumps(route.summary)} pools={route.pools} batches={len(exp_batches)}",
+        f"[DIRECT_STREAM] summary={json.dumps(route.summary)} pools={route.pools} batches={len(exp_batches)}",
         flush=True,
     )
 
@@ -347,7 +398,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
             tot_gb = total_target / (1024**3)
             mb_s = (bytes_written / (1024 * 1024)) / max(0.1, now - t0)
             print(
-                f"[H2V2_STREAM] {tag}: {gb:.2f}/{tot_gb:.2f} GiB ({100.0*bytes_written/total_target:.1f}%) avg={mb_s:.1f} MB/s",
+                f"[DIRECT_STREAM] {tag}: {gb:.2f}/{tot_gb:.2f} GiB ({100.0*bytes_written/total_target:.1f}%) avg={mb_s:.1f} MB/s",
                 flush=True,
             )
             last_log = now
@@ -396,7 +447,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
         entries.append((name, geom_off, geom_size, got_sha))
         log_progress(f"shared:{name} VERIFIED", force=True)
 
-    # 2. All 15,360 per-layer interleaved experts (3.250 GPU + 2.750 CPU)
+    # 2. All 15,360 experts keep their source tiers; placement is determined by the direct table.
     exp_geom_off, exp_geom_size = route.geom["experts"]
     exp_hash = hashlib.sha256()
     exp_done = 0
@@ -467,5 +518,5 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
     meta_out.parent.mkdir(parents=True, exist_ok=True)
     with meta_out.open("x", encoding="utf-8") as out:
         print(json.dumps(result, indent=2), file=out)
-    print("[H2V2_STREAM] SEALED_AND_READY:", json.dumps(result, ensure_ascii=False), flush=True)
+    print("[DIRECT_STREAM] SEALED_AND_READY:", json.dumps(result, ensure_ascii=False), flush=True)
     return result

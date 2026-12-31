@@ -153,7 +153,6 @@ def main():
     parser.add_argument("source",choices=["-"])
     parser.add_argument("mask",type=Path)
     parser.add_argument("root",type=Path)
-    parser.add_argument("--hot-backing",choices=["memfd"],default="memfd")
     parser.add_argument("--gen",type=int,required=True)
     parser.add_argument("--hold",type=Path,required=True)
     parser.add_argument("--reserve-mib",type=int,default=8192)

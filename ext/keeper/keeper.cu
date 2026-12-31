@@ -1,4 +1,6 @@
+#ifndef KEEPER_DIRECT_TEST
 #include <cuda.h>
+#endif
 #include "../../include/basalt/platform/direct_layout.hpp"
 #include <sys/random.h>
 #include <cerrno>
@@ -84,6 +86,9 @@ vector<string> split(const string& s,char sep){
 }
 
 // Load the driver only when a real GPU pool is requested.
+#ifdef KEEPER_DIRECT_TEST
+struct Context {};
+#else
 void* driver=nullptr;
 #define STR1(x) #x
 #define STR(x) STR1(x)
@@ -105,11 +110,15 @@ struct Context {
         if(driver) dlclose(driver);
     }
 };
+#endif
 struct Pool {
     size_t size=0, mapped=0, filled=0;
     map<size_t,size_t> ranges; // disjoint half-open intervals
-    FD fd; CUdeviceptr ptr=0; CUmemGenericAllocationHandle handle{};
-    bool allocated=false,reserved=false,attached=false,sealed=false;
+    FD fd;
+    bool allocated=false,sealed=false;
+#ifndef KEEPER_DIRECT_TEST
+    CUdeviceptr ptr=0; CUmemGenericAllocationHandle handle{};
+    bool reserved=false,attached=false;
     CUmemLocation location{};
     ~Pool(){
         try {if(attached) CU(cuMemUnmap,ptr,mapped);} catch(...) {}
@@ -121,6 +130,7 @@ struct Pool {
         CU(cuMemSetAccess,ptr,mapped,&a,1); unsigned long long actual=0;
         CU(cuMemGetAccess,&actual,&location,ptr); need(actual==flags,"gpu-access");
     }
+#endif
     bool file=false;
     void init(Context& ctx,size_t n,bool device,const string& disk){
         need(n>0,"size"); size=mapped=n;
@@ -136,9 +146,13 @@ struct Pool {
             need(fd.n>=0 && ftruncate(fd.n,n)==0,"file-create"); return;
         }
         if(!device){
-            fd.n=memfd_create("keeper1124",MFD_CLOEXEC);
+            fd.n=memfd_create("keeper-direct1",MFD_CLOEXEC);
             need(fd.n>=0 && ftruncate(fd.n,n)==0,"memfd"); return;
         }
+#ifdef KEEPER_DIRECT_TEST
+        (void)ctx;
+        throw runtime_error("test-device");
+#else
         ctx.init(); location={CU_MEM_LOCATION_TYPE_DEVICE,ctx.dev};
         CUmemAllocationProp p{}; p.location=location; p.type=CU_MEM_ALLOCATION_TYPE_PINNED;
         p.requestedHandleTypes=CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
@@ -151,11 +165,14 @@ struct Pool {
         if(mapped>size) CU(cuMemsetD8,ptr+size,0,mapped-size);
         CU(cuMemExportToShareableHandle,&fd.n,handle,p.requestedHandleTypes,0);
         need(fd.n>=0,"gpu-export");
+#endif
     }
     void seal(){
         if(sealed) return;
+#ifndef KEEPER_DIRECT_TEST
         if(allocated){ CU(cuCtxSynchronize); }
-        else if(file){
+#endif
+        if(file){
             need(fdatasync(fd.n)==0,"file-sync");
             need(posix_fadvise(fd.n,0,0,POSIX_FADV_DONTNEED)==0,"file-cache");
         }
@@ -171,9 +188,13 @@ struct Pool {
         ranges.emplace_hint(next,off,off+len);
     }
     void write_and_read(size_t pos,unsigned char* buf,size_t n){
+#ifndef KEEPER_DIRECT_TEST
         if(allocated){
             CU(cuMemcpyHtoD,ptr+pos,buf,n); CU(cuMemcpyDtoH,buf,ptr+pos,n);
-        } else {
+            return;
+        }
+#endif
+        {
             need(pwrite(fd.n,buf,n,pos)==ssize_t(n),"pwrite");
             need(pread(fd.n,buf,n,pos)==ssize_t(n),"pread");
         }
@@ -266,18 +287,17 @@ struct Server {
         if(!nl){need(line.size()<sizeof header,"header");return true;}
         auto w=split(line,32);
         need(w.size()>=3 && w[1]==abi && w[2]==gen,"identity");
-        const bool direct = abi == basalt::direct_layout::abi;
-        if(w[0]==(direct ? "SEAL1" : "SEAL") && w.size()==3){
+        if(w[0]=="SEAL1" && w.size()==3){
             for(auto& e:pools) need(e.second.filled==e.second.size,"incomplete");
             for(auto& e:pools) e.second.seal();
             ready=true; reply(s,"OK "+line); return false;
         }
         need(w.size()>=4 && pools.count(w[3]),"pool"); auto& p=pools.at(w[3]);
-        if(w[0]==(direct ? "WRITE1" : "WRITE") && w.size()==7){
+        if(w[0]=="WRITE1" && w.size()==7){
             need(!ready,"sealed"); client.begin(p,number(w[4]),number(w[5]),w[6]);
             return true;
         }
-        need(w[0]==(direct ? "MOUNT1" : "MOUNT") && w.size()==4,"operation"); need(ready,"unsealed");
+        need(w[0]=="MOUNT1" && w.size()==4,"operation"); need(ready,"unsealed");
         reply(s,"OK "+line+(p.allocated?" cuda ":p.file?" file ":" memfd ")+to_string(p.size)+" "+to_string(p.mapped),p.fd.n);
         return false;
     }
@@ -285,25 +305,27 @@ struct Server {
 static volatile sig_atomic_t stopping=0;
 void stop(int){stopping=1;}
 int main(int argc,char** argv) try {
-    need(argc>=6,"usage: keeper SOCKET ABI GEN cpu|cuda POOL:host|gpu:BYTES [shared:file:BYTES] ...");
+    need(argc==8,"usage: keeper SOCKET ABI GEN cuda gpu:gpu:BYTES cpu:host:BYTES shared:file:BYTES");
     string path=argv[1], mode=argv[4]; Server server; server.abi=argv[2]; server.gen=argv[3];
-    need(mode=="cpu" || mode=="cuda","mode");
+    need(server.abi==basalt::direct_layout::abi && mode=="cuda","direct1-layout");
     for(auto& token:{server.abi,server.gen}) need(token.size()<=128 && split(token,32).size()==1,"identity");
     sockaddr_un addr{}; addr.sun_family=AF_UNIX;
     need(!path.empty() && path.size()<sizeof addr.sun_path,"socket-path");
     auto slash=path.rfind(47); string parent=slash==string::npos?".":path.substr(0,slash);
     struct stat st{}; need(stat(parent.c_str(),&st)==0 && st.st_uid==geteuid() && (st.st_mode&0777)==0700,"private-directory");
-    if (server.abi.rfind("direct",0)==0) {
-        namespace layout = basalt::direct_layout;
-        need(server.abi==layout::abi && mode=="cuda" && argc==8 &&
-             argv[5]=="gpu:gpu:"+to_string(layout::gpu) && argv[6]=="cpu:host:"+to_string(layout::cpu) &&
-             argv[7]=="shared:file:"+to_string(layout::shared), "direct1-layout");
-    }
-    for(int i=5;i<argc;++i){
-        auto a=split(argv[i],58);
-        need(a.size()==3 && a[0].size()<=128 && !server.pools.count(a[0]) && (a[1]=="host" || a[1]=="gpu" || (a[0]=="shared" && a[1]=="file")),"pool-spec");
-        server.pools[a[0]].init(server.ctx,number(a[2]),mode=="cuda" && a[1]=="gpu",a[1]=="file"?parent:"");
-    }
+#ifdef KEEPER_DIRECT_TEST
+    constexpr size_t gpu_bytes=16,cpu_bytes=8*((1<<20)+13),shared_bytes=32;
+    constexpr bool device=false;
+#else
+    namespace layout=basalt::direct_layout;
+    constexpr size_t gpu_bytes=layout::gpu,cpu_bytes=layout::cpu,shared_bytes=layout::shared;
+    constexpr bool device=true;
+#endif
+    need(argv[5]=="gpu:gpu:"+to_string(gpu_bytes) && argv[6]=="cpu:host:"+to_string(cpu_bytes) &&
+         argv[7]=="shared:file:"+to_string(shared_bytes),"direct1-layout");
+    server.pools["gpu"].init(server.ctx,gpu_bytes,device,"");
+    server.pools["cpu"].init(server.ctx,cpu_bytes,false,"");
+    server.pools["shared"].init(server.ctx,shared_bytes,false,parent);
     umask(0077); FD listener(socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0));
     memcpy(addr.sun_path,path.c_str(),path.size()+1);
     need(listener.n>=0 && bind(listener.n,(sockaddr*)&addr,sizeof addr)==0,"bind");

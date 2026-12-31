@@ -264,7 +264,7 @@ class Leaks(ImageServer):
                 self.assertNotIn(leak, reply[1])
             self.assertIn("kind=url", text)
         self.assertIn("images.example", text)
-        _, text = self.logged("/home/someone/private/SIGSECRET.png")
+        _, text = self.logged("/fixture/private/SIGSECRET.png")
         self.assertNotIn("SIGSECRET", text)
         self.assertNotIn("private", text)
         self.assertIn("kind=path", text)

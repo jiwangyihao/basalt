@@ -676,7 +676,7 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
 
 bool PleReader::gather(Coalesced& win,const int32_t* ids,size_t n) const {
     const auto& v=impl_->split;
-    if (!v.dir || v.original || n>Coalesced::limit-win.slots.size()) return false;
+    if (!v.dir || n>Coalesced::limit-win.slots.size()) return false;
     for(size_t i=0;i<n;++i){
         if(uint32_t(ids[i])>=v.N) return false;
         uint32_t slot=v.dir[uint32_t(ids[i])];
@@ -753,11 +753,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             if(slot>=m.split.N-m.split.H){m.error="invalid cold slot";break;}
             ++m.cold;
             if(window) ++window->probes;
-            if(window && !m.split.original) if(const auto* p=window->lookup(slot)){
+            if(window) if(const auto* p=window->lookup(slot)){
                 ++window->hits;
                 std::memcpy(dst,p,rb); continue;
             }
-            if(!m.split.original)at=uint64_t(slot/28)*PAGE+(slot%28)*144;
+            at=uint64_t(slot/28)*PAGE+(slot%28)*144;
         }
         if (const uint8_t* hit = m.cache.find(rows[i])) {
             std::memcpy(dst, hit, rb);

@@ -1,6 +1,5 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
-#include "basalt/platform/finished.hpp"
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -146,8 +145,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the drafter loads only while the model starts";
         return false;
     }
-    const bool reuse = platform::keeper::finished_requested();
-    const int file = reuse ? -1 : reads->file(section.path);
+    const int file = reads->file(section.path);
     int dev = 0;
     cudaGetDevice(&dev);
     const auto queue = [&](uint64_t at, size_t bytes, void* dst) {   // file bytes `at` of the section's data to `dst`
@@ -159,22 +157,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         it.device = dev;
         reads->add(it);
     };
-    const auto borrow = [&](const TensorInfo& t, size_t src, size_t bytes, size_t pad,
-                            const std::vector<int>& rows, void** dst) {
-        if (dev != 0 || device != 0 || g->data_start() > section.bytes || t.offset > section.bytes - g->data_start() ||
-            src > section.bytes - g->data_start() - t.offset) {
-            err = "dspark: invalid finished device or source range";
-            return false;
-        }
-        const platform::keeper::Weight w{"dspark", t.name, (int)t.type, (int)t.type,
-            section.offset + g->data_start() + t.offset, src, t.shape, rows, bytes, pad};
-        const auto* page = platform::keeper::finished_span(w, dev, err);
-        if (!page) return false;
-        *dst = const_cast<uint8_t*>(page);   // never add this pointer to allocs
-        return true;
-    };
     const auto upload_t = [&](const TensorInfo& t, size_t bytes, void** dst, size_t pad = 0) {
-        if (reuse) return borrow(t, bytes, bytes, pad, {}, dst);
         if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
         queue(t.offset, bytes, *dst);
         return true;
@@ -208,18 +191,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     };
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
-    if (reuse && keep_asked > 0 && keep_asked < kExperts) {
-        for (const auto& ids : keep) if (ids.size() != (size_t)keep_asked) {
-            err = "dspark: cannot fall back from requested ranking in finished mode";
-            return false;
-        }
-    }
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
         w.type = (int) t->type;
         const size_t one = bytes_of(*t) / kExperts;
-        if (reuse) return borrow(*t, bytes_of(*t), one * k.size(), kMxfp4Pad, k, &w.p);
         if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
         return true;
@@ -232,7 +208,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             return false;
         }
         const size_t row = row_floats * 4;
-        if (reuse) return borrow(*t, bytes_of(*t), row * k.size(), 0, k, (void**) &p);
         if (k.empty() || !alloc((void**) &p, row * k.size())) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * row, row, (uint8_t*) p + i * row);
         return true;
@@ -297,7 +272,6 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         head.p = h->ptr;
         head_on_main = true;
     } else {
-        if (reuse) { err = "dspark: finished weights require the head device"; return false; }
         if (!alloc(&head.p, h->bytes)) {
             err = "dspark: out of device memory (output matrix)";
             return false;

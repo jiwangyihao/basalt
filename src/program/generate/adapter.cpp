@@ -23,7 +23,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
-#include "basalt/platform/finished.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -458,7 +457,6 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
             if (!basalt::core::read_expert_profile(basalt::core::FileRange(lreq.expert_profile), geo.n_layers,
                                                    geo.n_expert, ranked, slots, err)) return false;
         }
-        if (basalt::platform::keeper::finished_requested() && !basalt::platform::keeper::finished_open(err)) return false;
         frozen = !spans.empty();
     }
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one

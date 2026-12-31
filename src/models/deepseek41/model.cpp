@@ -1,5 +1,4 @@
 #include "basalt/platform/keeper.hpp"
-#include "basalt/platform/finished.hpp"
 #ifdef SHARDSPRINT_EXT
 #include "hooks.hpp"
 #endif
@@ -144,7 +143,7 @@ DsModel::~DsModel() {
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
     for (auto& [name, t] : dev_) {
-        if (!t.ptr || t.borrowed) continue;
+        if (!t.ptr) continue;
         core::OnDevice here(t.device);
         cudaFree(t.ptr);
     }
@@ -155,9 +154,7 @@ DsModel::~DsModel() {
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
-    const bool reuse = platform::keeper::finished_requested();
-    if (reuse && !platform::keeper::finished_open(err)) return false;
-    const int dense_file = reuse ? -1 : plan.file_fd(embd_fd_);
+    const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -173,16 +170,6 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
-        if (reuse) {
-            const platform::keeper::Weight w{"dense", name, t.type, d.type, t.offset, t.bytes, t.shape, {}, d.bytes, 0};
-            const auto* page = platform::keeper::finished_span(w, d.device, err);
-            if (!page) return false;
-            d.ptr = const_cast<uint8_t*>(page);
-            d.borrowed = true;
-            total += d.bytes;
-            dev_.emplace(name, std::move(d));
-            continue;
-        }
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name;
@@ -970,10 +957,6 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
-    if (r.ok() && platform::keeper::finished_requested()) {
-        if (!platform::keeper::finished_complete(err)) return {model::Status::Error, err};
-        basalt::log::info("basalt deepseek41", "F1 all requested dense and drafter weights bound; no private weight upload");
-    }
     return r;
 }
 

@@ -239,7 +239,7 @@ def run(c):
                              "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
             # Both children are live before the first Engram range is fetched.
             proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
-                       "--hot-backing","memfd","--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
+                       "--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
                        env=env,stdin=subprocess.PIPE)
             def progress(done):
                 nonlocal hot_bytes

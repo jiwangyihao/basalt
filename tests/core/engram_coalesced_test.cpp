@@ -17,14 +17,14 @@ int main(){
     assert(h>=0 && write(h,hot.data(),hot.size())==(ssize_t)hot.size());
     FILE* file=tmpfile();assert(file && fwrite(cold.data(),1,cold.size(),file)==cold.size() && !fflush(file));
     int c=dup(fileno(file)); char spec[128]; snprintf(spec,sizeof spec,"%d:%d:%d:%d:%d:4002",d,h,c,N,H);
-    setenv("BASALT_ENGRAM_SPLIT",spec,1);setenv("BASALT_ENGRAM_INPLACE","0",1);
+    setenv("BASALT_ENGRAM_SPLIT",spec,1);
     setenv("BASALT_PLE_COALESCE_WINDOW_TOKENS","262144",1);assert(Coalesced::window()==262144);
     assert(Coalesced::fits((2ull<<30)/144,10ull<<30));
     assert(!Coalesced::fits((2ull<<30)/144+1,10ull<<30));
     assert(!Coalesced::fits(5000000,11ull<<29));
     split_engram::View view;std::string error;
     assert(view.bind("/proc/self/fd/"+std::to_string(c),N,320,144,error));
-    assert(view.unified && view.mapped_bytes()==N*4+H*144);
+    assert(view.mapped_bytes()==N*4+H*144);
     assert(view.hot==reinterpret_cast<const uint8_t*>(view.dir)+N*4);
     view.clear();assert(view.mapped_bytes()==0 && view.fd==-1);
     PleReader r; std::string err; if(!r.open("/proc/self/fd/"+std::to_string(c),320,N,8,0,err,144)){fprintf(stderr,"%s\n",err.c_str());return 2;}
