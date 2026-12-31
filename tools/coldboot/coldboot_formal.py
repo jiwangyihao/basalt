@@ -40,6 +40,9 @@ def check(condition, reason):
 
 def config(path):
     c = json.loads(Path(path).read_text())
+    allowed = {"trunk_url","engram_url","gen","workers","engram_workers","port","reserve_mib",
+               "table","root","expert_profile","proj_edit","mask"}
+    check(isinstance(c,dict) and set(c)<=allowed, "unsupported launch option")
     for key in ("trunk_url", "engram_url"):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
@@ -88,6 +91,19 @@ def preflight(c):
     plan = json.loads(subprocess.check_output(PY+[str(KEEP/"direct.py"), "--plan-only", "--table", str(c["table"])], cwd=BASE))
     check(plan["pools"] == POOLS and plan["abi"] == direct.ABI, "wrong direct plan")
     return plan
+
+
+def hash_budget(meta, rec):
+    """Payload only: route tables, placement masks and lease metadata are control data."""
+    total = hashed = 0
+    for stage in (meta, rec):
+        n = stage["payload_bytes_total"]
+        count = stage["hash_bytes_total"]
+        check(type(n) is int and n > 0 and count == n, "invalid hash coverage")
+        total += n
+        hashed += count
+    check(hashed <= total, "duplicate payload hashing")
+    return dict(hash_bytes_total=hashed, payload_bytes_total=total, hash_ratio=hashed/total)
 
 
 def validate_meta(meta, plan, directory, gen):
@@ -255,6 +271,7 @@ def run(c):
             save()
             check(loader.wait()==0,"direct1 failed");del children["loader"]
             meta=json.loads((directory/"stream_meta.json").read_text());validate_meta(meta,plan,directory,gen)
+            report.update(hash_budget(meta,rec))
             report["direct1"]=meta
             report["seconds"]["direct1"]=meta["elapsed_s"]
             save()

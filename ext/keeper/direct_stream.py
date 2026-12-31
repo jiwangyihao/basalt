@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 from copy import deepcopy
 import hashlib
+import mmap
 from collections import deque
 from functools import partial
 from http_ranges import fetch_range, stats
@@ -128,6 +129,21 @@ class Route:
         return "\n".join(lines) + "\n"
 
 
+class PayloadHash:
+    """Count input to the content digests, separately from control-file authentication."""
+    def __init__(self):
+        self.bytes = 0
+
+    def update(self, digest, data):
+        digest.update(data)
+        self.bytes += memoryview(data).nbytes
+
+    def digest(self, data):
+        digest = hashlib.sha256()
+        self.update(digest, data)
+        return digest.hexdigest()
+
+
 class Keeper:
     def __init__(self, sock, abi, gen):
         check(abi == ABI, "invalid Keeper ABI")
@@ -136,9 +152,11 @@ class Keeper:
 
         self.local = threading.local()
         self.connections = []
+        self.views = {}
         self.lock = threading.Lock()
 
     def close(self):
+        self.unmap()
         for conn, reader in self.connections:
             reader.close()
             conn.close()
@@ -165,10 +183,45 @@ class Keeper:
         # Never replay an ambiguous write: the server rejects overlapping spans.
         check(reader.readline(1024) == b"OK " + wire, "Keeper rejected request")
 
+    def map_hosts(self, sizes):
+        for pool in ("cpu", "shared"):
+            wire = f"MAP1 {self.identity} {pool}\n".encode()
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(30)
+                conn.connect(self.sock)
+                conn.sendall(wire)
+                reply, fds, flags, _ = socket.recv_fds(conn, 1024, 1)
+                try:
+                    while reply and not reply.endswith(b"\n") and len(reply) < 1024:
+                        part = conn.recv(1024-len(reply))
+                        check(part, "short mapping reply")
+                        reply += part
+                    check(reply == b"OK " + wire and len(fds)==1 and not flags & socket.MSG_CTRUNC,
+                          "Keeper refused mapping")
+                    check(os.fstat(fds[0]).st_size == sizes[pool], "wrong Keeper pool size")
+                    self.views[pool] = mmap.mmap(fds[0], sizes[pool], access=mmap.ACCESS_WRITE)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
+
+    def unmap(self):
+        for view in self.views.values():
+            view.close()
+        self.views.clear()
+
     def write(self, pool, offset, data):
-        self.request(f"WRITE1 {self.identity} {pool} {offset} {len(data)} {sha(data)}", data)
+        span = f"{self.identity} {pool} {offset} {len(data)}"
+        if pool == "gpu":
+            self.request("WRITE1 " + span, data)
+            return
+        view = self.views[pool]
+        check(0 <= offset < offset+len(data) <= len(view), "invalid mapped write")
+        self.request("BEGIN1 " + span)
+        view[offset:offset+len(data)] = data
+        self.request("COMMIT1 " + span)
 
     def seal(self):
+        self.unmap()
         self.request(f"SEAL1 {self.identity}")
 
 
@@ -370,6 +423,7 @@ def stream_direct(
     reporter = threading.Thread(target=progress.run, daemon=True)
     reporter.start()
     try:
+        keeper.map_hosts(route.pools)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             return _load(pool, workers, keeper, progress, route, exp_batches, base_sections, base_q,
                          base_url, urls, gen, sock, map_out, view_out, meta_out, t0)
@@ -386,6 +440,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
 
     entries: list[tuple[str, int, int, str]] = []
     kmeta_payloads: dict[str, bytes] = {}
+    content = PayloadHash()
     bytes_written = 0
     last_log = time.monotonic()
     total_target = sum(route.pools.values())
@@ -410,7 +465,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
         if name == "experts.layout":
             data = route.layout
             assert len(data) == geom_size
-            sec_sha = sha(data)
+            sec_sha = content.digest(data)
             assert sec_sha == route.summary["layout_sha256"]
             keeper.write("shared", route.shared[name], data)
             progress.add(len(data))
@@ -434,7 +489,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
         jobs = ((base_url, src_start+co, cn, SIZES[base_q], "shared", dst_base+co)
                 for co, cn in chunk_specs)
         for data in ordered(pool, worker, jobs, 2*workers):
-            h.update(data)
+            content.update(h, data)
             if collect is not None:
                 collect.extend(data)
             bytes_written += len(data)
@@ -454,7 +509,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
     jobs = ((urls[b["q"]], b["src_off"], b["size"], SIZES[b["q"]], b["pool"], b["dst_off"])
             for b in exp_batches)
     for data in ordered(pool, worker, jobs, 2*workers):
-        exp_hash.update(data)
+        content.update(exp_hash, data)
         exp_done += len(data)
         bytes_written += len(data)
         log_progress("experts")
@@ -468,7 +523,8 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
     entries.sort(key=lambda e: geom_order[e[0]])
     bin_entries = [(name, off, n, bytes.fromhex(digest)) for name, off, n, digest in entries]
     header_bytes = header(bin_entries, route.summary["trunk"])
-    check(experts_sha == EXPERTS_SHA and sha(header_bytes) == HEADER_SHA, "unexpected model content")
+    header_sha = content.digest(header_bytes)
+    check(experts_sha == EXPERTS_SHA and header_sha == HEADER_SHA, "unexpected model content")
     keeper.write("shared", 0, header_bytes)
     progress.add(len(header_bytes))
     bytes_written += len(header_bytes)
@@ -481,6 +537,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
 
     # 3. Seal Keeper, write MAP and KMeta1 meta_view
     check(bytes_written == total_target, "incomplete transfer")
+    check(content.bytes == bytes_written-zero_len, "direct content hash coverage")
     keeper.seal()
     mapping = route.mapping(ABI, gen, LOGICAL).encode("ascii")
     map_out.parent.mkdir(parents=True, exist_ok=True)
@@ -505,12 +562,14 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
         "meta_view_path": str(view_out),
         "meta_view_sha256": view_sha,
         "source_sha256": route.pin,
-        "header_sha256": sha(header_bytes),
+        "header_sha256": header_sha,
         "experts_sha256": experts_sha,
         "experts_bytes": exp_done,
         "summary": route.summary,
         "pools": route.pools,
         "total_bytes_written": bytes_written,
+        "hash_bytes_total": content.bytes,
+        "payload_bytes_total": bytes_written-zero_len,
         **stats(),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "avg_mb_s": round((bytes_written / (1024 * 1024)) / max(0.1, time.monotonic() - t0), 2),

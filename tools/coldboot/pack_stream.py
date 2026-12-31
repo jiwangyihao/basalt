@@ -51,9 +51,10 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
     d=np.ndarray((n,),"<u4",buffer=dm)
     hot=np.ndarray((h,144),np.uint8,buffer=dm,offset=ds)
     digest=hashlib.sha256()
+    hash_bytes=0
     read_seconds=0.0
     def take(buf):
-        nonlocal read_seconds
+        nonlocal read_seconds,hash_bytes
         start=time.monotonic()
         view=memoryview(buf)
         readinto=getattr(src,"readinto",None)
@@ -68,6 +69,7 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
             view=view[count:]
         read_seconds+=time.monotonic()-start
         digest.update(buf)
+        hash_bytes+=memoryview(buf).nbytes
 
     block=65536
     buffers=[bytearray(min(n,block)*144) for _ in range(2)]
@@ -126,6 +128,7 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
                 pending=writer.submit(split_block,r,e,raw)
             pending.result()
         check(i==h and j==n-h and src.read(1)==b"","source length or row count")
+        check(hash_bytes==320+n*144,"Engram content hash coverage")
         check(digest.hexdigest()==expected,"source SHA256 mismatch")
         if tail:emit(np.zeros((28-tail,144),np.uint8))
         check(dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
@@ -140,6 +143,7 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
     record=dict(schema="native-hot50",gen=gen,n=n,h=h,mode=0,size=size,cold_bytes=size,
                 hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
                 directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
+                hash_bytes_total=hash_bytes,payload_bytes_total=320+n*144,
                 available_before=before,available_after=after,source=digest.hexdigest(),
                 sha256=digest.hexdigest(),mask_sha256=hashlib.sha256(bits).hexdigest(),
                 read_block_s=read_seconds,stream_s=write_done-start,total_s=time.monotonic()-start)

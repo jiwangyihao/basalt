@@ -70,7 +70,7 @@ class Direct(unittest.TestCase):
             client.write("gpu", 16, b"data")
             client.seal()
             self.assertEqual([c.args for c in request.call_args_list], [
-                (f"WRITE1 {direct.ABI} test gpu 16 4 {stream.sha(b'data')}", b"data"),
+                (f"WRITE1 {direct.ABI} test gpu 16 4", b"data"),
                 (f"SEAL1 {direct.ABI} test",)])
 
     def test_bad_table(self):

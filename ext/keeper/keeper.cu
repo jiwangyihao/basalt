@@ -26,16 +26,6 @@
 #include <algorithm>
 using namespace std;
 
-// OpenSSL 3 opaque EVP API (runtime library in CUDA devel image).
-extern "C" {
-struct evp_md_ctx_st; struct evp_md_st; struct engine_st;
-evp_md_ctx_st* EVP_MD_CTX_new();
-void EVP_MD_CTX_free(evp_md_ctx_st*);
-const evp_md_st* EVP_sha256();
-int EVP_DigestInit_ex(evp_md_ctx_st*,const evp_md_st*,engine_st*);
-int EVP_DigestUpdate(evp_md_ctx_st*,const void*,size_t);
-int EVP_DigestFinal_ex(evp_md_ctx_st*,unsigned char*,unsigned*);
-}
 void need(bool ok,const string& why){ if(!ok) throw runtime_error(why); }
 struct FD {
     int n=-1;
@@ -187,44 +177,33 @@ struct Pool {
         need(ranges.size() < 262144,"range-limit");
         ranges.emplace_hint(next,off,off+len);
     }
-    void write_and_read(size_t pos,unsigned char* buf,size_t n){
-#ifndef KEEPER_DIRECT_TEST
-        if(allocated){
-            CU(cuMemcpyHtoD,ptr+pos,buf,n); CU(cuMemcpyDtoH,buf,ptr+pos,n);
-            return;
-        }
+    void upload(size_t pos,const unsigned char* buf,size_t n){
+#ifdef KEEPER_DIRECT_TEST
+        need(pwrite(fd.n,buf,n,pos)==ssize_t(n),"pwrite");
+#else
+        CU(cuMemcpyHtoD,ptr+pos,buf,n);
 #endif
-        {
-            need(pwrite(fd.n,buf,n,pos)==ssize_t(n),"pwrite");
-            need(pread(fd.n,buf,n,pos)==ssize_t(n),"pread");
-        }
-    }
-    void commit(size_t off,size_t len){
-        if(file){
-            need(fdatasync(fd.n)==0,"file-flush");
-            need(posix_fadvise(fd.n,off,len,POSIX_FADV_DONTNEED)==0,"file-drop");
-        }
-        filled+=len;
     }
 };
 
 struct Client {
     FD fd;
-    string line,hash;
+    string line;
     Pool* pool=nullptr;
+    bool receiving=false;
     size_t offset=0,length=0,done=0,used=0;
-    unique_ptr<evp_md_ctx_st,decltype(&EVP_MD_CTX_free)> md{nullptr,EVP_MD_CTX_free};
     vector<unsigned char> buffer;
     chrono::steady_clock::time_point last=chrono::steady_clock::now();
     explicit Client(int s):fd(s){}
     ~Client(){ if(pool) pool->ranges.erase(offset); }
-    void begin(Pool& dest,size_t off,size_t len,const string& digest){
-        need(digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==string::npos,"digest");
-        if(!md) md.reset(EVP_MD_CTX_new());
-        need(md && EVP_DigestInit_ex(md.get(),EVP_sha256(),nullptr)==1,"sha-init");
+    void begin(Pool& dest,size_t off,size_t len,bool gpu){
+        need(!pool,"pending");
         dest.reserve_range(off,len);
-        offset=off; length=len; done=used=0; pool=&dest; hash=digest;
-        if(buffer.empty()) buffer.resize(1<<20);
+        offset=off; length=len; done=used=0; pool=&dest; receiving=gpu;
+        if(gpu && buffer.empty()) buffer.resize(1<<20);
+    }
+    void commit(){
+        pool->filled+=length; pool=nullptr; receiving=false;
     }
     bool receive(){
         const size_t chunk=min(buffer.size(),length-done);
@@ -233,15 +212,10 @@ struct Client {
         need(n>0,"short");
         used+=size_t(n);
         if(used<chunk) return false;
-        pool->write_and_read(offset+done,buffer.data(),chunk);
-        need(EVP_DigestUpdate(md.get(),buffer.data(),chunk)==1,"sha-update");
+        pool->upload(offset+done,buffer.data(),chunk);
         done+=chunk; used=0;
         if(done<length) return false;
-        unsigned char digest[32]; unsigned count=0;
-        need(EVP_DigestFinal_ex(md.get(),digest,&count)==1 && count==32,"sha-final");
-        char hex[65]; for(int i=0;i<32;++i) snprintf(hex+2*i,3,"%02x",digest[i]);
-        need(hash==hex,"checksum");
-        pool->commit(offset,length); pool=nullptr;
+        commit();
         return true;
     }
 };
@@ -268,7 +242,7 @@ struct Server {
         const int s=client.fd.n;
         auto& line=client.line;
         client.last=chrono::steady_clock::now();
-        if(client.pool){
+        if(client.receiving){
             if(client.receive()){
                 if(!reply(s,"OK "+line)) return false;
                 line.clear();
@@ -287,15 +261,35 @@ struct Server {
         if(!nl){need(line.size()<sizeof header,"header");return true;}
         auto w=split(line,32);
         need(w.size()>=3 && w[1]==abi && w[2]==gen,"identity");
+        need(!client.pool || w[0]=="COMMIT1","pending");
         if(w[0]=="SEAL1" && w.size()==3){
             for(auto& e:pools) need(e.second.filled==e.second.size,"incomplete");
             for(auto& e:pools) e.second.seal();
             ready=true; reply(s,"OK "+line); return false;
         }
         need(w.size()>=4 && pools.count(w[3]),"pool"); auto& p=pools.at(w[3]);
-        if(w[0]=="WRITE1" && w.size()==7){
-            need(!ready,"sealed"); client.begin(p,number(w[4]),number(w[5]),w[6]);
+        if(w[0]=="MAP1" && w.size()==4){
+            need(!ready && w[3]!="gpu","map");
+            reply(s,"OK "+line,p.fd.n); return false;
+        }
+        if(w[0]=="WRITE1" && w.size()==6){
+            need(!ready,"sealed"); need(w[3]=="gpu","write-pool");
+            client.begin(p,number(w[4]),number(w[5]),true);
             return true;
+        }
+        // The trusted loader owns a writable mapping. A range is counted only
+        // after its owner confirms the write; disconnect discards the reservation.
+        if((w[0]=="BEGIN1" || w[0]=="COMMIT1") && w.size()==6){
+            need(!ready,"sealed"); need(w[3]!="gpu","mapped-pool");
+            const auto off=number(w[4]), len=number(w[5]);
+            if(w[0]=="BEGIN1"){
+                client.begin(p,off,len,false);
+            } else {
+                need(client.pool==&p && client.offset==off && client.length==len,"reservation");
+                client.commit();
+            }
+            if(!reply(s,"OK "+line)) return false;
+            line.clear(); return true;
         }
         need(w[0]=="MOUNT1" && w.size()==4,"operation"); need(ready,"unsealed");
         reply(s,"OK "+line+(p.allocated?" cuda ":p.file?" file ":" memfd ")+to_string(p.size)+" "+to_string(p.mapped),p.fd.n);
@@ -314,7 +308,7 @@ int main(int argc,char** argv) try {
     auto slash=path.rfind(47); string parent=slash==string::npos?".":path.substr(0,slash);
     struct stat st{}; need(stat(parent.c_str(),&st)==0 && st.st_uid==geteuid() && (st.st_mode&0777)==0700,"private-directory");
 #ifdef KEEPER_DIRECT_TEST
-    constexpr size_t gpu_bytes=16,cpu_bytes=8*((1<<20)+13),shared_bytes=32;
+    constexpr size_t gpu_bytes=8*((1<<20)+13),cpu_bytes=16,shared_bytes=32;
     constexpr bool device=false;
 #else
     namespace layout=basalt::direct_layout;
