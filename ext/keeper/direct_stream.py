@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
-import http.client
+from collections import deque
+from functools import partial
+from http_ranges import fetch_range, stats
 import json
 import lzma
 import os
@@ -15,7 +17,7 @@ import struct
 import threading
 import time
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 MAX = 32 << 20
 HEADER_BYTES = 65536
@@ -125,16 +127,36 @@ class Keeper:
         check(all(re.fullmatch(r"[A-Za-z0-9_.-]+", v) for v in (abi, gen)), "identity")
         self.sock, self.identity = str(sock), f"{abi} {gen}"
 
+        self.local = threading.local()
+        self.connections = []
+        self.lock = threading.Lock()
+
+    def close(self):
+        for conn, reader in self.connections:
+            reader.close()
+            conn.close()
+        self.connections.clear()
+        self.local = threading.local()
+
     def request(self, line, data=b""):
-        with socket.socket(socket.AF_UNIX) as conn:
+        if not hasattr(self.local, "channel"):
+            conn = socket.socket(socket.AF_UNIX)
             conn.settimeout(120)
-            conn.connect(self.sock)
-            wire = (line + "\n").encode()
-            conn.sendall(wire)
-            if data:
-                conn.sendall(data)
-            with conn.makefile("rb") as source:
-                check(source.readline(1024) == b"OK " + wire, "Keeper rejected request")
+            try:
+                conn.connect(self.sock)
+                self.local.channel = (conn, conn.makefile("rb"))
+            except BaseException:
+                conn.close()
+                raise
+            with self.lock:
+                self.connections.append(self.local.channel)
+        conn, reader = self.local.channel
+        wire = (line + "\n").encode()
+        conn.sendall(wire)
+        if data:
+            conn.sendall(data)
+        # Never replay an ambiguous write: the server rejects overlapping spans.
+        check(reader.readline(1024) == b"OK " + wire, "Keeper rejected request")
 
     def write(self, pool, offset, data):
         self.request(f"WRITE {self.identity} {pool} {offset} {len(data)} {sha(data)}", data)
@@ -205,67 +227,54 @@ def source_url(base, q):
     return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/")+"/"+TIER_FILES[q], u.query, ""))
 
 
-_sessions = threading.local()
+class Progress:
+    def __init__(self, directory):
+        self.path = directory / "progress.json"
+        self.start = time.monotonic()
+        self.done = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def add(self, n):
+        with self.lock:
+            self.done += n
+
+    def publish(self):
+        elapsed = time.monotonic() - self.start
+        with self.lock:
+            n = self.done
+        record = dict(bytes_done=n, mb_s=n / 1e6 / max(elapsed, .001), elapsed_s=elapsed, **stats())
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record))
+        tmp.replace(self.path)
+
+    def run(self):
+        while not self.stop.wait(2):
+            self.publish()
 
 
-def fetch_range(url, start, length, retries=12, *, total=None):
-    """Reissue just the unfinished interval; never replay a partial Keeper write."""
-    check(start >= 0 and 0 < length <= MAX and retries >= 0, "invalid range")
-    data = bytearray(length)
-    end = start + length - 1
-    done = 0
-    for attempt in range(retries+1):
-        target = url
-        conn = None
-        try:
-            for _ in range(6):
-                u = urlsplit(target)
-                check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password,
-                      "invalid download address")
-                origin = (u.scheme, u.hostname, u.port)
-                conn = getattr(_sessions, "conn", None)
-                if not conn or _sessions.origin != origin:
-                    if conn:
-                        conn.close()
-                    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-                    conn = _sessions.conn = cls(u.hostname, u.port, timeout=45)
-                    _sessions.origin = origin
-                headers = {"Range": f"bytes={start+done}-{end}", "Accept-Encoding": "identity"}
-                token = os.environ.get("BASALT_DOWNLOAD_TOKEN")
-                if token and u.netloc == urlsplit(url).netloc and u.scheme == urlsplit(url).scheme:
-                    check(u.scheme == "https" and not any(c.isspace() for c in token), "token requires HTTPS and no whitespace")
-                    headers["Authorization"] = "Bearer " + token
-                conn.request("GET", urlunsplit(("", "", u.path or "/", u.query, "")), headers=headers)
-                with conn.getresponse() as response:
-                    if response.status in (301, 302, 303, 307, 308):
-                        conn.close()
-                        target = urljoin(target, response.getheader("Location", ""))
-                        check(not (u.scheme == "https" and urlsplit(target).scheme != "https"), "insecure redirect")
-                        continue
-                    if response.status in (408, 429) or response.status >= 500:
-                        raise OSError("temporary download failure")
-                    check(response.status == 206, f"expected HTTP 206, got {response.status}")
-                    span = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", response.getheader("Content-Range", ""))
-                    check(span and tuple(map(int, span.groups()[:2])) == (start+done, end)
-                          and int(span[3]) > end and (total is None or int(span[3]) == total), "wrong Content-Range")
-                    check(response.getheader("Content-Encoding", "identity") == "identity", "encoded download")
-                    check(response.getheader("Content-Length") in (None, str(length-done)), "wrong Content-Length")
-                    while done < length:
-                        chunk = response.read1(min(1 << 20, length-done))
-                        if not chunk:
-                            raise EOFError
-                        data[done:done+len(chunk)] = chunk
-                        done += len(chunk)
-                    if response.length is None:
-                        conn.close()
-                    return data
-            raise ValueError("too many redirects")
-        except (http.client.HTTPException, OSError, EOFError):
-            if conn:
-                conn.close()
-            if attempt == retries:
-                raise RuntimeError(f"download failed at byte {start+done}") from None
-            time.sleep(min(8, 0.25 * 2**attempt))
+def ordered(pool, fn, items, limit):
+    """Workers commit immediately; only digest consumption is ordered and bounded."""
+    pending = deque()
+    try:
+        for item in items:
+            pending.append(pool.submit(fn, item))
+            if len(pending) == limit:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
+def transfer(keeper, progress, job):
+    url, start, length, total, name, offset = job
+    data = fetch_range(url, start, length, total=total)
+    check(len(data) == length, "short range")
+    keeper.write(name, offset, data)
+    progress.add(length)
+    return data
 
 
 def stream_h2v2(
@@ -306,6 +315,23 @@ def stream_h2v2(
     base_url = urls[base_q]
     base_sections = route.sections
     keeper = Keeper(sock, ABI, gen)
+    progress = Progress(meta_out.parent)
+    reporter = threading.Thread(target=progress.run, daemon=True)
+    reporter.start()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return _load(pool, workers, keeper, progress, route, exp_batches, base_sections, base_q,
+                         base_url, urls, gen, sock, map_out, view_out, meta_out, t0)
+    finally:
+        progress.stop.set()
+        reporter.join()
+        keeper.close()
+        progress.publish()
+
+
+def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, base_q,
+          base_url, urls, gen, sock, map_out, view_out, meta_out, t0):
+    worker = partial(transfer, keeper, progress)
 
     entries: list[tuple[str, int, int, str]] = []
     kmeta_payloads: dict[str, bytes] = {}
@@ -336,6 +362,7 @@ def stream_h2v2(
             sec_sha = sha(data)
             assert sec_sha == route.summary["layout_sha256"]
             keeper.write("shared", route.shared[name], data)
+            progress.add(len(data))
             bytes_written += len(data)
             entries.append((name, geom_off, geom_size, sec_sha))
             log_progress(f"section {name}", force=True)
@@ -353,30 +380,14 @@ def stream_h2v2(
             off += n
         h = hashlib.sha256()
         collect = bytearray() if name in KMETA_WHITELIST else None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, max(1, len(chunk_specs)))) as pool:
-            inflight: list[tuple[int, int, concurrent.futures.Future]] = []
-            it = iter(chunk_specs)
-            window = min(workers, 12)
-            for _ in range(window):
-                try:
-                    co, cn = next(it)
-                    inflight.append((co, cn, pool.submit(fetch_range, base_url, src_start + co, cn, total=SIZES[base_q])))
-                except StopIteration:
-                    break
-            while inflight:
-                co, cn, fut = inflight.pop(0)
-                try:
-                    nco, ncn = next(it)
-                    inflight.append((nco, ncn, pool.submit(fetch_range, base_url, src_start + nco, ncn, total=SIZES[base_q])))
-                except StopIteration:
-                    pass
-                data = fut.result()
-                h.update(data)
-                if collect is not None:
-                    collect.extend(data)
-                keeper.write("shared", dst_base + co, data)
-                bytes_written += len(data)
-                log_progress(f"shared:{name}")
+        jobs = ((base_url, src_start+co, cn, SIZES[base_q], "shared", dst_base+co)
+                for co, cn in chunk_specs)
+        for data in ordered(pool, worker, jobs, 2*workers):
+            h.update(data)
+            if collect is not None:
+                collect.extend(data)
+            bytes_written += len(data)
+            log_progress(f"shared:{name}")
         got_sha = h.hexdigest()
         if got_sha != sec["sha256"]:
             raise RuntimeError(f"section SHA mismatch {name}: got={got_sha} want={sec['sha256']}")
@@ -389,29 +400,13 @@ def stream_h2v2(
     exp_geom_off, exp_geom_size = route.geom["experts"]
     exp_hash = hashlib.sha256()
     exp_done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        inflight_e: list[tuple[dict[str, Any], concurrent.futures.Future]] = []
-        it_e = iter(exp_batches)
-        window = min(workers, 16)
-        for _ in range(window):
-            try:
-                b = next(it_e)
-                inflight_e.append((b, pool.submit(fetch_range, urls[b["q"]], b["src_off"], b["size"], total=SIZES[b["q"]])))
-            except StopIteration:
-                break
-        while inflight_e:
-            b, fut = inflight_e.pop(0)
-            try:
-                nb = next(it_e)
-                inflight_e.append((nb, pool.submit(fetch_range, urls[nb["q"]], nb["src_off"], nb["size"], total=SIZES[nb["q"]])))
-            except StopIteration:
-                pass
-            data = fut.result()
-            exp_hash.update(data)
-            keeper.write(b["pool"], b["dst_off"], data)
-            exp_done += len(data)
-            bytes_written += len(data)
-            log_progress("experts")
+    jobs = ((urls[b["q"]], b["src_off"], b["size"], SIZES[b["q"]], b["pool"], b["dst_off"])
+            for b in exp_batches)
+    for data in ordered(pool, worker, jobs, 2*workers):
+        exp_hash.update(data)
+        exp_done += len(data)
+        bytes_written += len(data)
+        log_progress("experts")
     assert exp_done == exp_geom_size
     experts_sha = exp_hash.hexdigest()
     entries.append(("experts", exp_geom_off, exp_geom_size, experts_sha))
@@ -424,11 +419,13 @@ def stream_h2v2(
     header_bytes = header(bin_entries, route.summary["trunk"])
     check(experts_sha == EXPERTS_SHA and sha(header_bytes) == HEADER_SHA, "unexpected model content")
     keeper.write("shared", 0, header_bytes)
+    progress.add(len(header_bytes))
     bytes_written += len(header_bytes)
 
     zero_off, zero_len = route.zero
     if zero_len > 0:
         keeper.write("shared", zero_off, b"\x00" * zero_len)
+        progress.add(zero_len)
         bytes_written += zero_len
 
     # 3. Seal Keeper, write MAP and KMeta1 meta_view
@@ -463,6 +460,7 @@ def stream_h2v2(
         "summary": route.summary,
         "pools": route.pools,
         "total_bytes_written": bytes_written,
+        **stats(),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "avg_mb_s": round((bytes_written / (1024 * 1024)) / max(0.1, time.monotonic() - t0), 2),
     }

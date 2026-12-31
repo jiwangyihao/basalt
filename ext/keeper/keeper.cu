@@ -2,6 +2,8 @@
 #include "../../include/basalt/platform/direct_layout.hpp"
 #include <sys/random.h>
 #include <cerrno>
+#include <chrono>
+#include <poll.h>
 #include <sys/vfs.h>
 #include <linux/magic.h>
 #include <dlfcn.h>
@@ -159,39 +161,71 @@ struct Pool {
         }
         sealed=true;
     }
-    void ingest(int sock,size_t off,size_t len,const string& hash){
+    // Reserve before receiving any payload. Pending intervals also exclude overlaps.
+    void reserve_range(size_t off,size_t len){
         need(!sealed && len && off<size && len<=size-off,"bounds");
         auto next=ranges.lower_bound(off);
         need((next==ranges.end() || off+len<=next->first) &&
              (next==ranges.begin() || prev(next)->second<=off),"overlap");
-        need(hash.size()==64 && hash.find_first_not_of("0123456789abcdef")==string::npos,"digest");
-        unique_ptr<evp_md_ctx_st,decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(),EVP_MD_CTX_free);
-        need(md && EVP_DigestInit_ex(md.get(),EVP_sha256(),nullptr)==1,"sha-init");
-        vector<unsigned char> b(min<size_t>(len,4<<20));
-        for(size_t pos=off;pos<off+len;){
-            size_t n=min(b.size(),off+len-pos);
-            need(recv(sock,b.data(),n,MSG_WAITALL)==ssize_t(n),"short");
-            if(allocated){
-                CU(cuMemcpyHtoD,ptr+pos,b.data(),n); CU(cuMemcpyDtoH,b.data(),ptr+pos,n);
-            } else {
-                need(pwrite(fd.n,b.data(),n,pos)==ssize_t(n),"pwrite");
-                need(pread(fd.n,b.data(),n,pos)==ssize_t(n),"pread");
-            }
-            need(EVP_DigestUpdate(md.get(),b.data(),n)==1,"sha-update"); pos+=n;
+        need(ranges.size() < 262144,"range-limit");
+        ranges.emplace_hint(next,off,off+len);
+    }
+    void write_and_read(size_t pos,unsigned char* buf,size_t n){
+        if(allocated){
+            CU(cuMemcpyHtoD,ptr+pos,buf,n); CU(cuMemcpyDtoH,buf,ptr+pos,n);
+        } else {
+            need(pwrite(fd.n,buf,n,pos)==ssize_t(n),"pwrite");
+            need(pread(fd.n,buf,n,pos)==ssize_t(n),"pread");
         }
-        unsigned char digest[32]; unsigned count=0;
-        need(EVP_DigestFinal_ex(md.get(),digest,&count)==1 && count==32,"sha-final");
-        char hex[65]; for(int i=0;i<32;++i) snprintf(hex+2*i,3,"%02x",digest[i]);
-        need(hash==hex,"checksum");
+    }
+    void commit(size_t off,size_t len){
         if(file){
             need(fdatasync(fd.n)==0,"file-flush");
             need(posix_fadvise(fd.n,off,len,POSIX_FADV_DONTNEED)==0,"file-drop");
         }
-        ranges.emplace(off,off+len); filled+=len;
+        filled+=len;
     }
 };
 
-void reply(int s,const string& text,int fd=-1){
+struct Client {
+    FD fd;
+    string line,hash;
+    Pool* pool=nullptr;
+    size_t offset=0,length=0,done=0,used=0;
+    unique_ptr<evp_md_ctx_st,decltype(&EVP_MD_CTX_free)> md{nullptr,EVP_MD_CTX_free};
+    vector<unsigned char> buffer;
+    chrono::steady_clock::time_point last=chrono::steady_clock::now();
+    explicit Client(int s):fd(s){}
+    ~Client(){ if(pool) pool->ranges.erase(offset); }
+    void begin(Pool& dest,size_t off,size_t len,const string& digest){
+        need(digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==string::npos,"digest");
+        if(!md) md.reset(EVP_MD_CTX_new());
+        need(md && EVP_DigestInit_ex(md.get(),EVP_sha256(),nullptr)==1,"sha-init");
+        dest.reserve_range(off,len);
+        offset=off; length=len; done=used=0; pool=&dest; hash=digest;
+        if(buffer.empty()) buffer.resize(1<<20);
+    }
+    bool receive(){
+        const size_t chunk=min(buffer.size(),length-done);
+        const ssize_t n=recv(fd.n,buffer.data()+used,chunk-used,MSG_DONTWAIT);
+        if(n<0 && (errno==EINTR || errno==EAGAIN)) return false;
+        need(n>0,"short");
+        used+=size_t(n);
+        if(used<chunk) return false;
+        pool->write_and_read(offset+done,buffer.data(),chunk);
+        need(EVP_DigestUpdate(md.get(),buffer.data(),chunk)==1,"sha-update");
+        done+=chunk; used=0;
+        if(done<length) return false;
+        unsigned char digest[32]; unsigned count=0;
+        need(EVP_DigestFinal_ex(md.get(),digest,&count)==1 && count==32,"sha-final");
+        char hex[65]; for(int i=0;i<32;++i) snprintf(hex+2*i,3,"%02x",digest[i]);
+        need(hash==hex,"checksum");
+        pool->commit(offset,length); pool=nullptr;
+        return true;
+    }
+};
+
+bool reply(int s,const string& text,int fd=-1){
     string data=text+char(10); iovec io{data.data(),data.size()};
     msghdr m{}; m.msg_iov=&io; m.msg_iovlen=1;
     alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
@@ -204,33 +238,48 @@ void reply(int s,const string& text,int fd=-1){
     while(n>0 && size_t(n)<data.size()){
         data.erase(0,n); n=send(s,data.data(),data.size(),MSG_NOSIGNAL);
     }
+    return n==ssize_t(data.size());
 }
 struct Server {
     Context ctx; map<string,Pool> pools; string abi,gen; bool ready=false;
-    void handle(int s){
-        ucred u{}; socklen_t len=sizeof u; timeval timeout{30,0};
-        need(getsockopt(s,SOL_SOCKET,SO_PEERCRED,&u,&len)==0 && u.uid==geteuid(),"peer");
-        need(setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout)==0,"timeout");
-        string line; char c;
-        for(;;){
-            need(line.size()<1024 && recv(s,&c,1,0)==1,"header");
-            if(c==10) break; line+=c;
+    // All GPU operations stay on the thread owning the primary CUDA context.
+    bool handle(Client& client){
+        const int s=client.fd.n;
+        auto& line=client.line;
+        client.last=chrono::steady_clock::now();
+        if(client.pool){
+            if(client.receive()){
+                if(!reply(s,"OK "+line)) return false;
+                line.clear();
+            }
+            return true;
         }
+        char header[1024];
+        const ssize_t n=recv(s,header,sizeof header-line.size(),MSG_PEEK|MSG_DONTWAIT);
+        if(n<0 && (errno==EINTR || errno==EAGAIN)) return true;
+        if(!n && line.empty()) return false;
+        need(n>0,"header");
+        const char* nl=static_cast<const char*>(memchr(header,10,n));
+        const size_t take=nl ? size_t(nl-header)+1 : size_t(n);
+        need(recv(s,header,take,MSG_DONTWAIT)==ssize_t(take),"header");
+        line.append(header,take-(nl!=nullptr));
+        if(!nl){need(line.size()<sizeof header,"header");return true;}
         auto w=split(line,32);
         need(w.size()>=3 && w[1]==abi && w[2]==gen,"identity");
         const bool direct = abi == basalt::direct_layout::abi;
         if(w[0]==(direct ? "SEAL1" : "SEAL") && w.size()==3){
             for(auto& e:pools) need(e.second.filled==e.second.size,"incomplete");
             for(auto& e:pools) e.second.seal();
-            ready=true; reply(s,"OK "+line); return;
+            ready=true; reply(s,"OK "+line); return false;
         }
         need(w.size()>=4 && pools.count(w[3]),"pool"); auto& p=pools.at(w[3]);
         if(w[0]==(direct ? "WRITE1" : "WRITE") && w.size()==7){
-            need(!ready,"sealed"); p.ingest(s,number(w[4]),number(w[5]),w[6]);
-            reply(s,"OK "+line); return;
+            need(!ready,"sealed"); client.begin(p,number(w[4]),number(w[5]),w[6]);
+            return true;
         }
         need(w[0]==(direct ? "MOUNT1" : "MOUNT") && w.size()==4,"operation"); need(ready,"unsealed");
         reply(s,"OK "+line+(p.allocated?" cuda ":p.file?" file ":" memfd ")+to_string(p.size)+" "+to_string(p.mapped),p.fd.n);
+        return false;
     }
 };
 static volatile sig_atomic_t stopping=0;
@@ -263,11 +312,40 @@ int main(int argc,char** argv) try {
     need(sigaction(SIGTERM,&act,nullptr)==0 && sigaction(SIGINT,&act,nullptr)==0,"signal");
     need(listen(listener.n,64)==0,"listen");
     cout<<"READY "<<server.abi<<" "<<server.gen<<endl;
+    constexpr size_t max_clients=64;
+    map<int,unique_ptr<Client>> clients;
     while(!stopping){
-        FD client(accept4(listener.n,nullptr,nullptr,SOCK_CLOEXEC));
-        if(client.n<0 && errno==EINTR) continue;
-        need(client.n>=0,"accept");
-        try {server.handle(client.n);} catch(const exception& e){reply(client.n,string("ERR ")+e.what());}
+        pollfd events[max_clients+1]{};
+        events[0]={listener.n,POLLIN,0};
+        size_t count=1;
+        for(auto& entry:clients) events[count++]={entry.first,POLLIN,0};
+        int rc=poll(events,count,1000);
+        if(rc<0 && errno==EINTR) continue;
+        need(rc>=0,"poll");
+        for(size_t i=1;i<count && !stopping;i++){
+            int s=events[i].fd;
+            auto& c=*clients.at(s);
+            if(!events[i].revents){
+                if((c.pool || !c.line.empty()) && chrono::steady_clock::now()-c.last>chrono::seconds(30))
+                    clients.erase(s);
+                continue;
+            }
+            try {
+                if(!server.handle(c)) clients.erase(s);
+            } catch(const exception& e){
+                reply(s,string("ERR ")+e.what()); clients.erase(s);
+            }
+        }
+        if(!stopping && (events[0].revents & POLLIN)){
+            int s=accept4(listener.n,nullptr,nullptr,SOCK_CLOEXEC|SOCK_NONBLOCK);
+            if(s<0 && (errno==EINTR || errno==EAGAIN)) continue;
+            need(s>=0,"accept");
+            auto client=make_unique<Client>(s);
+            ucred u{}; socklen_t len=sizeof u;
+            if(getsockopt(s,SOL_SOCKET,SO_PEERCRED,&u,&len)!=0 || u.uid!=geteuid()) continue;
+            if(clients.size()>=max_clients){reply(s,"ERR busy");continue;}
+            clients.emplace(s,std::move(client));
+        }
     }
     return 0;
 } catch(const exception& e){cerr<<"keeper: "<<e.what()<<endl; return 1;}

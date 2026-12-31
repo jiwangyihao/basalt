@@ -2,6 +2,7 @@
 """Foreground supervisor for one fresh direct1 generation."""
 import argparse
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -43,11 +44,12 @@ def config(path):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
     c.setdefault("gen", 1)
-    c.setdefault("workers", 8)
+    c.setdefault("workers", 16)
+    c.setdefault("engram_workers", 12)
     c.setdefault("port", 18090)
     c.setdefault("reserve_mib", 8192)
     c.setdefault("table", "data/experts.tsv")
-    for name, limit in (("gen", 2**63-1), ("workers", 16), ("port", 65535), ("reserve_mib", 2**31)):
+    for name, limit in (("gen", 2**63-1), ("workers", 16), ("engram_workers", 16), ("port", 65535), ("reserve_mib", 2**31)):
         check(type(c[name]) is int and 0 < c[name] <= limit, name)
     for key in ("root", "mask", "expert_profile", "proj_edit", "table"):
         check(isinstance(c[key], str) and c[key], key)
@@ -68,7 +70,7 @@ def resources(root):
 def admit(c, r):
     check(r["sm"] == "12.0", "SM120 required")
     check(r["gpu_free"] >= POOLS["gpu"] + (12 << 30) + 1792*split.MIB, "GPU headroom")
-    check(r["ram_available"] >= POOLS["cpu"] + HOT + (5 << 30), "RAM headroom")
+    check(r["ram_available"] >= POOLS["cpu"] + HOT + (5 << 30) + buffer_budget(c), "RAM headroom")
     check(r["disk_free"] >= POOLS["shared"] + COLD + c["reserve_mib"]*split.MIB + (128 << 20), "disk headroom")
 
 
@@ -99,12 +101,37 @@ def validate_meta(meta, plan, directory, gen):
         check(meta[name+"_path"] == str(p) and hashlib.sha256(p.read_bytes()).hexdigest() == meta[name+"_sha256"], name)
 
 
-def pump(url, pipe, total=SOURCE):
-    with pipe:
-        for start in range(0,total,stream.MAX):
-            length = min(total-start,stream.MAX)
-            part = stream.fetch_range(url,start,length,total=total)
-            check(len(part)==length and pipe.write(part)==length,"short Engram stream")
+def pump(url, pipe, total=SOURCE, workers=12, progress=None):
+    """At most workers ranges in flight, plus the block being written."""
+    check(1 <= workers <= 16, "engram_workers")
+    def fetch(start):
+        length = min(total-start, stream.MAX)
+        part = stream.fetch_range(url, start, length, total=total)
+        check(len(part) == length, "short Engram stream")
+        return part
+    done = 0
+    with pipe, ThreadPoolExecutor(max_workers=workers) as pool:
+        for part in stream.ordered(pool, fetch, range(0, total, stream.MAX), workers):
+            check(pipe.write(part) == len(part), "short Engram pipe write")
+            done += len(part)
+            if progress:
+                progress(done)
+    check(done == total, "incomplete Engram stream")
+
+
+def buffer_budget(c):
+    # Two direct windows (fetch + ordered digest), one Engram window, consumer
+    # blocks and the packer working allowance, in addition to the existing floor.
+    return (2*c.get("workers",16)+c.get("engram_workers",12)+4)*stream.MAX + split.WORK
+
+
+def receipt_progress(directory, start, done, finished=None):
+    path = directory / "progress.json"
+    direct_stats = json.loads(path.read_text()) if path.exists() else dict(
+        bytes_done=0, mb_s=0, retry_count=0, redirect_refreshes=0)
+    elapsed = max(.001, (finished or clock())-start)
+    hot_stats = dict(bytes_done=done, elapsed_s=elapsed, mb_s=done/elapsed/1e6, **stream.stats())
+    return dict(direct1=direct_stats, engram=hot_stats)
 
 
 def validate_hot(rec, gen):
@@ -159,7 +186,18 @@ def run(c):
     hot=root/"hot.sock"; gen=str(c["gen"])
     children={}; start=clock(); stop=threading.Event(); samples=[]
     report=dict(loaded=False, seconds={}, pids={}, peaks={}, generation=gen)
+    lock = threading.RLock()
+    transfer_start = hot_done = None
+    hot_bytes = 0
     def save():
+        with lock:
+            publish()
+    def publish():
+        if transfer_start is not None:
+            metrics = receipt_progress(directory, transfer_start, hot_bytes, hot_done)
+            report["progress"] = metrics
+            for key in ("retry_count", "redirect_refreshes"):
+                report[key] = sum(item[key] for item in metrics.values())
         if samples:
             report["peaks"] = dict(samples=len(samples),gpu_used=max(s["gpu_used"] for s in samples),
                 ram_available_min=min(s["ram_available"] for s in samples),disk_free_min=min(s["disk_free"] for s in samples),
@@ -167,9 +205,13 @@ def run(c):
                 disk_delta=samples[0]["disk_free"]-min(s["disk_free"] for s in samples))
         tmp=root/"receipt.tmp";tmp.write_text(json.dumps(report,sort_keys=True));tmp.replace(root/"receipt.json")
     def sample():
-        while not stop.wait(2):
+        deadline = clock()+15
+        while not stop.wait(min(2, max(0, deadline-clock()))):
             try:samples.append(resources(root))
             except (OSError,ValueError,subprocess.SubprocessError):report["sampling_error"]=True
+            if clock() >= deadline:
+                save()
+                deadline += 15
     @contextlib.contextmanager
     def stage(name):
         report["stage"]=name;save();t=clock()
@@ -188,22 +230,34 @@ def run(c):
         with stage("keeper"):
             spawn("keeper",[str(KEEP/"keeper-standalone"),str(directory/"s"),direct.ABI,gen,"cuda",*plan["keeper_args_shared_file"]],env=env)
             until(lambda:(directory/"s").is_socket(),children,60)
-        with stage("direct1"):
+        with stage("parallel_load"):
+            transfer_start = clock()
+            report["buffer_budget"] = buffer_budget(c)
             dl=env.copy();dl["BASALT_TRUNK_URL"]=c["trunk_url"]
             if os.getenv("BASALT_DOWNLOAD_TOKEN"):dl["BASALT_DOWNLOAD_TOKEN"]=os.environ["BASALT_DOWNLOAD_TOKEN"]
             loader=spawn("loader",PY+[str(KEEP/"direct.py"),"--directory",str(directory),"--gen",gen,
                              "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
-            check(loader.wait()==0,"direct1 failed");del children["loader"]
-            meta=json.loads((directory/"stream_meta.json").read_text());validate_meta(meta,plan,directory,gen)
-            report["direct1"]=meta
-        with stage("engram"):
+            # Both children are live before the first Engram range is fetched.
             proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
                        "--hot-backing","memfd","--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
                        env=env,stdin=subprocess.PIPE)
-            pump(c["engram_url"],proc.stdin)
-            until(hot.is_socket,children,180)
+            def progress(done):
+                nonlocal hot_bytes
+                hot_bytes = done
+                check(loader.poll() in (None, 0), "direct1 failed")
+                check(children["keeper"].poll() is None, "Keeper exited")
+            pump(c["engram_url"], proc.stdin, workers=c["engram_workers"], progress=progress)
+            hot_done = clock()
+            until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},180)
             rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"])
             report["engram"]=rec
+            report["seconds"]["engram"] = clock()-transfer_start
+            save()
+            check(loader.wait()==0,"direct1 failed");del children["loader"]
+            meta=json.loads((directory/"stream_meta.json").read_text());validate_meta(meta,plan,directory,gen)
+            report["direct1"]=meta
+            report["seconds"]["direct1"]=meta["elapsed_s"]
+            save()
         with stage("serve"):
             cold=lease.receive(hot,c["gen"])
             env.update({k:os.environ[k] for k in ("BASALT_ENGRAM_SPLIT","BASALT_ENGRAM_PREFIX")})

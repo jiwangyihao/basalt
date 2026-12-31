@@ -1,5 +1,6 @@
 """Fixed direct-resident H2v2 loader. Set BASALT_TRUNK_URL to a tier directory or {file} URL template."""
 import argparse
+import sys
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -63,6 +64,8 @@ def place(base, manifest, table=TABLE):
 
 def loader(table=TABLE):
     # A private module instance preserves the legacy loader for experiments in the same process.
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     spec = importlib.util.spec_from_file_location("direct_stream", Path(__file__).with_name("direct_stream.py"))
     stream = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stream)
@@ -93,7 +96,7 @@ def main():
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--gen")
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
     require(__debug__ and 1 <= args.workers <= 16, "loader requires assertions and 1..16 workers")
     stream = loader(args.table)
