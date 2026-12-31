@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-MAX = 32 << 20
+MAX = 64 << 20
 _lock = threading.Lock()
 _counters = dict(retry_count=0, redirect_refreshes=0)
 _idle = OrderedDict()
@@ -53,10 +53,10 @@ def _connection(origin):
             with _lock:
                 pool = _idle.setdefault(origin, [])
                 _idle.move_to_end(origin)
-                if len(pool) < 16:
+                if len(pool) < 32:
                     pool.append(conn)
                     conn = None
-                if len(_idle) > 16:
+                if len(_idle) > 32:
                     for stale in _idle.popitem(last=False)[1]:
                         stale.close()
     finally:

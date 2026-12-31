@@ -17,9 +17,9 @@ def main():
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--gen")
-    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--workers", type=int, default=28)
     args = parser.parse_args()
-    check(__debug__ and 1 <= args.workers <= 16, "loader requires assertions and 1..16 workers")
+    check(__debug__ and 1 <= args.workers <= 32, "loader requires assertions and 1..32 workers")
     common = dict(table=args.table, workers=args.workers)
     if args.plan_only:
         plan = stream_direct(**common, sock=None, gen=None, map_out=None, view_out=None, meta_out=None, plan_only=True)

@@ -96,8 +96,10 @@ class SinglePass(unittest.TestCase):
             pools=dict(cpu=half,gpu=half,shared=total-len(expert)),zero=(0,0),
             shared={k:o for k,o,d in sections},mapping=lambda *_:"fixture-map")
         sec={"tensor":dict(size_bytes=len(shared),offset=0,sha256=sha(shared).hexdigest())}
-        jobs=[dict(q=275,src_off=i*half,size=half,pool=k,dst_off=0) for i,k in enumerate(("cpu","gpu"))]
+        jobs=[dict(q=275,src_off=0,size=len(expert),slices=[("cpu",0,half),("gpu",0,half)])]
+        fetched=[]
         def fetch(url, start, length, total):
+            fetched.append(url)
             return (expert if url=="tier" else shared)[start:start+length]
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root=Path(tmp)
@@ -118,6 +120,9 @@ class SinglePass(unittest.TestCase):
                     {275:"tier"},"1","s",root/"map",root/"view",root/"meta",time.monotonic())
                 rec,_,_=pack_stream.assemble(stack,io.BytesIO(raw),mask,root,1,n=n,h=h,
                     expected=sha(raw).hexdigest(),reserve=0)
+            self.assertEqual(fetched,["tier","base"])
+            self.assertEqual(meta["coalesced_batches"],1)
+            self.assertGreaterEqual(min(meta["experts_s"],meta["shared_s"]),0)
             # Match the complete control objects, not just their summed lengths.
             # A control view embeds the model header; only a full match is exempt.
             controls = [mask, (root/"map").read_bytes(), (root/"view").read_bytes()]

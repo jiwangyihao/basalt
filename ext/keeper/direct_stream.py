@@ -21,7 +21,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-MAX = 32 << 20
+MAX = 64 << 20
 HEADER_BYTES = 65536
 ALIGN = 2097152
 PLAN_SHA = "0a9dbbd91527e07cd0bc572384e5e3d3ae6ac89f446f5c05ca3d7b4555932658"
@@ -282,38 +282,23 @@ def build_direct_route(table=TABLE):
 
 
 def build_expert_batches(records: list[list[Any]], max_chunk: int = MAX) -> list[dict[str, Any]]:
-    """Coalesce consecutive records that share (tier, contiguous src, same pool, contiguous dst) up to max_chunk."""
-    batches: list[dict[str, Any]] = []
-    cur: dict[str, Any] | None = None
-    for layer, exp, q, src_off, n, pool, dst_off in records:
-        if (
-            cur is not None
-            and cur["q"] == q
-            and cur["pool"] == pool
-            and cur["src_end"] == src_off
-            and cur["dst_end"] == dst_off
-            and (cur["size"] + n) <= max_chunk
-        ):
-            cur["src_end"] += n
-            cur["dst_end"] += n
-            cur["size"] += n
-            cur["count"] += 1
+    """Coalesce contiguous source bytes; consume destination slices in logical order."""
+    batches = []
+    cur = None
+    for _, _, q, src_off, n, pool, dst_off in records:
+        check(0 < n <= max_chunk, "expert exceeds chunk limit")
+        if (cur is None or cur["q"] != q or cur["src_off"] + cur["size"] != src_off
+                or cur["size"] + n > max_chunk):
+            cur = dict(q=q, src_off=src_off, size=0, count=0, slices=[])
+            batches.append(cur)
+        slices = cur["slices"]
+        if slices and slices[-1][0] == pool and slices[-1][1] + slices[-1][2] == dst_off:
+            _, offset, length = slices[-1]
+            slices[-1] = (pool, offset, length + n)
         else:
-            if cur is not None:
-                batches.append(cur)
-            cur = {
-                "q": q,
-                "file": TIER_FILES[q],
-                "src_off": src_off,
-                "src_end": src_off + n,
-                "pool": pool,
-                "dst_off": dst_off,
-                "dst_end": dst_off + n,
-                "size": n,
-                "count": 1,
-            }
-    if cur is not None:
-        batches.append(cur)
+            slices.append((pool, dst_off, n))
+        cur["size"] += n
+        cur["count"] += 1
     return batches
 
 
@@ -359,28 +344,86 @@ class Progress:
             self.publish()
 
 
-def ordered(pool, fn, items, limit):
-    """Workers commit immediately; only digest consumption is ordered and bounded."""
+def ordered(pool, fn, items, limit, *, budget, charge):
+    """Reserve worst-case live bytes before submission, release after consumption."""
     pending = deque()
+    used = 0
     try:
         for item in items:
-            pending.append(pool.submit(fn, item))
-            if len(pending) == limit:
-                yield pending.popleft().result()
+            size = charge(item)
+            check(0 < size <= budget and limit > 0, "range exceeds in-flight budget")
+            while pending and (len(pending) >= limit or used + size > budget):
+                cost, future = pending.popleft()
+                yield future.result()
+                del future
+                used -= cost
+            pending.append((size, pool.submit(fn, item)))
+            used += size
         while pending:
-            yield pending.popleft().result()
+            _, future = pending.popleft()
+            yield future.result()
+            del future
     finally:
-        for future in pending:
+        for _, future in pending:
             future.cancel()
 
 
+def direct_budget(workers):
+    return max(2, workers) * MAX
+
+
+def charge(job):
+    length, slices = job[2], job[4]
+    # A mixed range must detach GPU fragments from the CPU backing buffer.
+    gpu = sum(n for name, _, n in slices if name == "gpu")
+    return length + (gpu if gpu != length else 0)
+
+
 def transfer(keeper, progress, job):
-    url, start, length, total, name, offset = job
+    url, start, length, total, slices, section = job
     data = fetch_range(url, start, length, total=total)
     check(len(data) == length, "short range")
-    keeper.write(name, offset, data)
+    cursor = 0
+    parts = []
+    mixed = any(name != "gpu" for name, _, _ in slices)
+    for name, offset, n in slices:
+        with memoryview(data)[cursor:cursor+n] as piece:
+            check(n > 0 and len(piece) == n, "bad destination slice")
+            keeper.write(name, offset, piece)
+            # Return offsets, not exported mmap views: even failed jobs can unmap.
+            parts.append((name, offset, n, (bytes(piece) if mixed else data) if name == "gpu" else None))
+        cursor += n
+    check(cursor == length, "slice coverage")
     progress.add(length)
-    return data
+    return section, parts
+
+
+def consume(content, digest, keeper, parts, collect=None):
+    count = 0
+    for name, offset, n, data in parts:
+        if name == "gpu":
+            check(len(data) == n, "GPU fragment length")
+            content.update(digest, data)
+        else:
+            with memoryview(keeper.views[name])[offset:offset+n] as view:
+                check(len(view) == n, "mapped fragment length")
+                content.update(digest, view)
+                if collect is not None:
+                    collect.extend(view)
+        count += n
+    return count
+
+
+def shared_jobs(route, sections, url, total):
+    # Round robin across sections; offsets within each section stay monotonic.
+    active = deque((name, 0) for name in sections if sections[name]["size_bytes"])
+    while active:
+        name, at = active.popleft()
+        sec = sections[name]
+        size = min(MAX, sec["size_bytes"] - at)
+        yield (url, sec["offset"] + at, size, total, [("shared", route.shared[name]+at, size)], name)
+        if at+size < sec["size_bytes"]:
+            active.append((name, at+size))
 
 
 def stream_direct(
@@ -458,65 +501,57 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
             )
             last_log = now
 
-    # 1. Non-expert shared sections + experts.layout
+    # Experts are disk-free. Let Engram make progress before touching shared storage.
+    budget = direct_budget(workers)
+    exp_geom_off, exp_geom_size = route.geom["experts"]
+    exp_hash = hashlib.sha256()
+    exp_done = 0
+    phase = time.monotonic()
+    jobs = ((urls[b["q"]], b["src_off"], b["size"], SIZES[b["q"]], b["slices"], "experts")
+            for b in exp_batches)
+    for _, parts in ordered(pool, worker, jobs, 2*workers, budget=budget, charge=charge):
+        n = consume(content, exp_hash, keeper, parts)
+        del parts
+        exp_done += n
+        bytes_written += n
+        log_progress("experts")
+    experts_sha = exp_hash.hexdigest()
+    check(exp_done == exp_geom_size and experts_sha == EXPERTS_SHA, "expert content mismatch")
+    entries.append(("experts", exp_geom_off, exp_geom_size, experts_sha))
+    experts_s = time.monotonic() - phase
+    phase = time.monotonic()
+    log_progress("experts verified", force=True)
+
+    sections, hashes, collected = {}, {}, {}
     for name, (geom_off, geom_size) in route.geom.items():
         if name == "experts":
             continue
         if name == "experts.layout":
             data = route.layout
-            assert len(data) == geom_size
             sec_sha = content.digest(data)
-            assert sec_sha == route.summary["layout_sha256"]
+            check(len(data) == geom_size and sec_sha == route.summary["layout_sha256"], "layout mismatch")
             keeper.write("shared", route.shared[name], data)
             progress.add(len(data))
             bytes_written += len(data)
             entries.append((name, geom_off, geom_size, sec_sha))
-            log_progress(f"section {name}", force=True)
             continue
-
         sec = base_sections[name]
-        assert sec["size_bytes"] == geom_size
-        src_start = sec["offset"]
-        dst_base = route.shared[name]
-        chunk_specs = []
-        off = 0
-        while off < geom_size:
-            n = min(MAX, geom_size - off)
-            chunk_specs.append((off, n))
-            off += n
-        h = hashlib.sha256()
-        collect = bytearray() if name in KMETA_WHITELIST else None
-        jobs = ((base_url, src_start+co, cn, SIZES[base_q], "shared", dst_base+co)
-                for co, cn in chunk_specs)
-        for data in ordered(pool, worker, jobs, 2*workers):
-            content.update(h, data)
-            if collect is not None:
-                collect.extend(data)
-            bytes_written += len(data)
-            log_progress(f"shared:{name}")
-        got_sha = h.hexdigest()
-        if got_sha != sec["sha256"]:
-            raise RuntimeError(f"section SHA mismatch {name}: got={got_sha} want={sec['sha256']}")
-        if collect is not None:
-            kmeta_payloads[name] = bytes(collect)
-        entries.append((name, geom_off, geom_size, got_sha))
-        log_progress(f"shared:{name} VERIFIED", force=True)
-
-    # 2. All 15,360 experts keep their source tiers; placement is determined by the direct table.
-    exp_geom_off, exp_geom_size = route.geom["experts"]
-    exp_hash = hashlib.sha256()
-    exp_done = 0
-    jobs = ((urls[b["q"]], b["src_off"], b["size"], SIZES[b["q"]], b["pool"], b["dst_off"])
-            for b in exp_batches)
-    for data in ordered(pool, worker, jobs, 2*workers):
-        content.update(exp_hash, data)
-        exp_done += len(data)
-        bytes_written += len(data)
-        log_progress("experts")
-    assert exp_done == exp_geom_size
-    experts_sha = exp_hash.hexdigest()
-    entries.append(("experts", exp_geom_off, exp_geom_size, experts_sha))
-    log_progress(f"experts VERIFIED sha={experts_sha}", force=True)
+        check(sec["size_bytes"] == geom_size, "section size mismatch")
+        sections[name] = sec
+        hashes[name] = hashlib.sha256()
+        if name in KMETA_WHITELIST:
+            collected[name] = bytearray()
+    jobs = shared_jobs(route, sections, base_url, SIZES[base_q])
+    for name, parts in ordered(pool, worker, jobs, 2*workers, budget=budget, charge=charge):
+        bytes_written += consume(content, hashes[name], keeper, parts, collected.get(name))
+        del parts
+        log_progress(f"shared:{name}")
+    for name, sec in sections.items():
+        got_sha = hashes[name].hexdigest()
+        check(got_sha == sec["sha256"], f"section SHA mismatch: {name}")
+        if name in collected:
+            kmeta_payloads[name] = collected[name]
+        entries.append((name, *route.geom[name], got_sha))
 
     # Sort into exact geometry order and write exact 32-byte digests into Basalt v2 header
     geom_order = {name: i for i, name in enumerate(route.geom.keys())}
@@ -539,6 +574,7 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
     check(bytes_written == total_target, "incomplete transfer")
     check(content.bytes == bytes_written-zero_len, "direct content hash coverage")
     keeper.seal()
+    shared_s = time.monotonic() - phase
     mapping = route.mapping(ABI, gen, LOGICAL).encode("ascii")
     map_out.parent.mkdir(parents=True, exist_ok=True)
     with map_out.open("xb") as out:
@@ -565,6 +601,8 @@ def _load(pool, workers, keeper, progress, route, exp_batches, base_sections, ba
         "header_sha256": header_sha,
         "experts_sha256": experts_sha,
         "experts_bytes": exp_done,
+        "experts_s": experts_s, "shared_s": shared_s,
+        "coalesced_batches": len(exp_batches), "inflight_limit": budget,
         "summary": route.summary,
         "pools": route.pools,
         "total_bytes_written": bytes_written,

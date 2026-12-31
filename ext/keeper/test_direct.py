@@ -48,18 +48,41 @@ class Direct(unittest.TestCase):
             [sys.executable, "-ISB", direct.__file__, "--plan-only"], cwd=self.root, env={}))
         self.assertEqual(plan["abi"], direct.ABI)
         self.assertEqual(plan["source_pin"], self.route.pin)
-        self.assertEqual(plan["coalesced_batches"], 10319)
+        self.assertEqual(plan["coalesced_batches"], 7053)
         self.assertEqual(plan["keeper_args_shared_file"], [
             "gpu:gpu:76716943872", "cpu:host:120193402368", "shared:file:19200646767"])
         with self.assertRaises(ValueError):
             self.route.mapping("invalid", "test", stream.LOGICAL)
 
     def test_stream_batches(self):
-        batches = stream.build_expert_batches(self.fixed["records"])
+        records = self.fixed["records"]
+        batches = stream.build_expert_batches(records)
+        self.assertEqual(len(batches), 7053)
+        self.assertEqual(sum(len(b["slices"]) for b in batches), 8215)
+        self.assertEqual(sum(b["size"] for b in batches), self.route.summary["experts"])
         totals = {"cpu": 0, "gpu": 0}
+        index = 0
         for batch in batches:
-            self.assertEqual(batch["dst_off"], totals[batch["pool"]])
-            totals[batch["pool"]] += batch["size"]
+            self.assertEqual(set(batch), {"q", "src_off", "size", "count", "slices"})
+            self.assertLessEqual(batch["size"], 64 << 20)
+            consumed = 0
+            begin = index
+            for pool, offset, length in batch["slices"]:
+                self.assertEqual(offset, totals[pool])
+                self.assertGreater(length, 0)
+                left = length
+                while left:
+                    _, _, q, src, n, target, dst = records[index]
+                    self.assertEqual((q, src), (batch["q"], batch["src_off"] + consumed))
+                    self.assertEqual((target, dst), (pool, totals[pool]))
+                    self.assertLessEqual(n, left)
+                    left -= n
+                    totals[pool] += n
+                    consumed += n
+                    index += 1
+            self.assertEqual(index - begin, batch["count"])
+            self.assertEqual(consumed, batch["size"])
+        self.assertEqual(index, len(records))
         self.assertEqual(totals, {k: self.route.pools[k] for k in totals})
         self.assertEqual(sum(b["count"] for b in batches), 15360)
         self.assertEqual(stream.ABI, "direct1-" + direct.TABLE_PIN)
@@ -72,6 +95,51 @@ class Direct(unittest.TestCase):
             self.assertEqual([c.args for c in request.call_args_list], [
                 (f"WRITE1 {direct.ABI} test gpu 16 4", b"data"),
                 (f"SEAL1 {direct.ABI} test",)])
+
+    def test_batch_boundaries(self):
+        # Equal offsets across pools do not merge. Source gaps and tier changes end a fetch.
+        rows = [[0, i, *spec] for i, spec in enumerate([
+            (275, 10, 4, "cpu", 0), (275, 14, 3, "gpu", 0), (275, 17, 3, "gpu", 3),
+            (275, 20, 2, "gpu", 6), (275, 22, 2, "gpu", 12),
+            (275, 26, 2, "gpu", 14), (325, 28, 2, "gpu", 16)])]
+        batches = stream.build_expert_batches(rows, max_chunk=10)
+        self.assertEqual([b["size"] for b in batches], [10, 4, 2, 2])
+        self.assertEqual(batches[0]["slices"], [("cpu", 0, 4), ("gpu", 0, 6)])
+        self.assertEqual(batches[1]["slices"], [("gpu", 6, 2), ("gpu", 12, 2)])
+        self.assertEqual(stream.build_expert_batches([]), [])
+        with self.assertRaises(ValueError):
+            stream.build_expert_batches(rows, max_chunk=3)
+
+    def test_mixed_pool_round_trip(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from functools import partial
+        from unittest.mock import Mock
+
+        class Sink:
+            def __init__(self):
+                self.views = {"cpu": bytearray(7), "gpu": bytearray(5)}
+
+            def write(self, name, offset, data):
+                self.views[name][offset:offset+len(data)] = data
+
+        source = b"abcdefghijkl"
+        records = [[0, 0, 275, 0, 3, "cpu", 0], [0, 1, 275, 3, 2, "gpu", 0],
+                   [0, 2, 275, 5, 4, "cpu", 3], [0, 3, 275, 9, 3, "gpu", 2]]
+        jobs = [("fixture", b["src_off"], b["size"], len(source), b["slices"], "experts")
+                for b in stream.build_expert_batches(records, max_chunk=9)]
+        self.assertEqual([stream.charge(job) for job in jobs], [11, 3])
+        sink, progress, content = Sink(), Mock(), Mock()
+        content.update.side_effect = lambda digest, piece: digest.update(piece)
+        digest = hashlib.sha256()
+        def fetch(url, start, size, *, total):
+            return bytearray(source[start:start+size])
+        with patch.object(stream, "fetch_range", fetch), ThreadPoolExecutor(2) as pool:
+            fn = partial(stream.transfer, sink, progress)
+            for section, parts in stream.ordered(pool, fn, jobs, 2, budget=14, charge=stream.charge):
+                self.assertEqual(section, "experts")
+                stream.consume(content, digest, sink, parts)
+        self.assertEqual(digest.digest(), hashlib.sha256(source).digest())
+        self.assertEqual(sink.views, {"cpu": b"abcfghi", "gpu": b"dejkl"})
 
     def test_bad_table(self):
         table = self.root / "wrong.tsv"

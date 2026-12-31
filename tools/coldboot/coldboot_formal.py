@@ -47,12 +47,12 @@ def config(path):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
     c.setdefault("gen", 1)
-    c.setdefault("workers", 16)
+    c.setdefault("workers", 28)
     c.setdefault("engram_workers", 12)
     c.setdefault("port", 18090)
     c.setdefault("reserve_mib", 8192)
     c.setdefault("table", "data/experts.tsv")
-    for name, limit in (("gen", 2**63-1), ("workers", 16), ("engram_workers", 16), ("port", 65535), ("reserve_mib", 2**31)):
+    for name, limit in (("gen", 2**63-1), ("workers", 32), ("engram_workers", 16), ("port", 65535), ("reserve_mib", 2**31)):
         check(type(c[name]) is int and 0 < c[name] <= limit, name)
     for key in ("root", "mask", "expert_profile", "proj_edit", "table"):
         check(isinstance(c[key], str) and c[key], key)
@@ -127,18 +127,21 @@ def pump(url, pipe, total=SOURCE, workers=12, progress=None):
         return part
     done = 0
     with pipe, ThreadPoolExecutor(max_workers=workers) as pool:
-        for part in stream.ordered(pool, fetch, range(0, total, stream.MAX), workers):
+        for part in stream.ordered(pool, fetch, range(0, total, stream.MAX), workers,
+                                   budget=workers*stream.MAX, charge=lambda at: min(stream.MAX,total-at)):
             check(pipe.write(part) == len(part), "short Engram pipe write")
             done += len(part)
+            del part
             if progress:
                 progress(done)
     check(done == total, "incomplete Engram stream")
 
 
 def buffer_budget(c):
-    # Two direct windows (fetch + ordered digest), one Engram window, consumer
-    # blocks and the packer working allowance, in addition to the existing floor.
-    return (2*c.get("workers",16)+c.get("engram_workers",12)+4)*stream.MAX + split.WORK
+    # Include HTTP scratch, Keeper receive buffers, metadata and packer work.
+    direct = stream.direct_budget(c.get("workers",28))
+    engram = c.get("engram_workers",12)*stream.MAX
+    return direct + engram + 4*stream.MAX + split.WORK
 
 
 def receipt_progress(directory, start, done, finished=None):
@@ -273,6 +276,7 @@ def run(c):
             meta=json.loads((directory/"stream_meta.json").read_text());validate_meta(meta,plan,directory,gen)
             report.update(hash_budget(meta,rec))
             report["direct1"]=meta
+            report.update({k:meta[k] for k in ("experts_s","shared_s","coalesced_batches")})
             report["seconds"]["direct1"]=meta["elapsed_s"]
             save()
         with stage("serve"):
