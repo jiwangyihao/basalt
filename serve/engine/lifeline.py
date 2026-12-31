@@ -161,6 +161,18 @@ def _remember(child: subprocess.Popen) -> subprocess.Popen:
     return child
 
 
+def engine_fds(env=None):
+    """Forward the native lease to both engine planning and execution."""
+    runtime = env if env is not None else os.environ
+    if runtime.get("BASALT_DIRECT_LAYOUT") != "1" or os.name != "posix":
+        return {}
+    fds = [int(x) for x in runtime["BASALT_ENGRAM_SPLIT"].split(":")[:3]]
+    fds.append(int(runtime["BASALT_ENGRAM_PREFIX"]))
+    if runtime.get("BASALT_TELEMETRY_TOKEN_FD"):
+        fds.append(int(runtime["BASALT_TELEMETRY_TOKEN_FD"]))
+    return {"pass_fds": tuple(fds)}
+
+
 def popen(args, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
     if WINDOWS:

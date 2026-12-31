@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import mmap
+import random
 import tempfile
 import time
 import unittest
@@ -14,6 +15,33 @@ from unittest.mock import patch
 import coldboot_formal as formal
 import pack_stream
 from coldboot_formal import stream
+
+
+def check_coverage(sources, updates):
+    """Locate actual SHA inputs in independent fixtures, not in the loader's counters."""
+    intervals = {name: [] for name in sources}
+    for chunk in updates:
+        hits = []
+        for name, source in sources.items():
+            start = source.find(chunk)
+            if start >= 0:
+                if source.find(chunk, start+1) >= 0:
+                    raise AssertionError(f"ambiguous fixture interval in {name}")
+                hits.append((name, start))
+        if len(hits) != 1:
+            raise AssertionError(f"unknown or ambiguous SHA input: {len(chunk)} bytes")
+        name, start = hits[0]
+        intervals[name].append((start, start + len(chunk)))
+    for name, spans in intervals.items():
+        cursor = 0
+        for start, end in sorted(spans):
+            if start != cursor:
+                kind = "overlap" if start < cursor else "gap"
+                raise AssertionError(f"{name}: {kind} at {start}, expected {cursor}")
+            cursor = end
+        if cursor != len(sources[name]):
+            raise AssertionError(f"{name}: gap after {cursor}")
+    return sum(map(len, updates))
 
 
 class SinglePass(unittest.TestCase):
@@ -45,17 +73,18 @@ class SinglePass(unittest.TestCase):
             digest = sha()
             class Observed:
                 def update(self, data):
-                    seen.append(memoryview(data).nbytes)
+                    seen.append(bytes(data))  # snapshot before the read buffer is reused
                     digest.update(data)
                 def hexdigest(self):return digest.hexdigest()
             result = Observed()
             if initial:result.update(initial)
             return result
         n=131072; h=n//2; mask=bytes([85])*(n//8)
-        raw=b"GGUF"+bytes(316)+bytes(range(256))*(n*144//256)
-        expert=bytes(range(256))*8192
+        rng=random.Random(613)
+        raw=b"GGUF"+rng.randbytes(316+n*144)
+        expert=rng.randbytes(2<<20)
         half=len(expert)//2
-        shared=b"content"*12345
+        shared=rng.randbytes(7*12345)
         head=stream.HEADER_BYTES
         layout=b"fixture-layout"
         sections=[("experts.layout",head,layout),("tensor",head+len(layout),shared),
@@ -89,10 +118,27 @@ class SinglePass(unittest.TestCase):
                     {275:"tier"},"1","s",root/"map",root/"view",root/"meta",time.monotonic())
                 rec,_,_=pack_stream.assemble(stack,io.BytesIO(raw),mask,root,1,n=n,h=h,
                     expected=sha(raw).hexdigest(),reserve=0)
-            # Count every SHA constructor and update independently. Only the three
-            # separately published control objects are outside the payload budget.
-            control=len(mask)+(root/"map").stat().st_size+(root/"view").stat().st_size
-            actual=sum(seen)-control
+            # Match the complete control objects, not just their summed lengths.
+            # A control view embeds the model header; only a full match is exempt.
+            controls = [mask, (root/"map").read_bytes(), (root/"view").read_bytes()]
+            for item in controls:
+                self.assertEqual(seen.count(item), 1)
+                seen.remove(item)
+            control = sum(map(len, controls))
+            sources = {"direct1": header + b"".join(data for _, _, data in sections),
+                       "engram": raw}
+            actual = check_coverage(sources, seen)
+            # Replace one real interval by its same-size neighbour, both ways.
+            # Byte totals are unchanged; a total-only gate cannot detect this.
+            for name, pair in (("direct1", (expert[:half], expert[half:])),
+                               ("engram", (raw[320:320+n*72], raw[320+n*72:]))):
+                for i, error in enumerate(("gap", "overlap")):
+                    with self.subTest(source=name, missing=i):
+                        broken = seen.copy()
+                        broken[broken.index(pair[i])] = pair[1-i]
+                        self.assertEqual(sum(map(len, broken)), actual)
+                        with self.assertRaisesRegex(AssertionError, f"{name}: {error}"):
+                            check_coverage(sources, broken)
             budget=formal.hash_budget(meta,rec)
             self.assertEqual(actual,budget["hash_bytes_total"])
             self.assertEqual(actual,total+len(raw))

@@ -119,7 +119,7 @@ class KeeperModel:
             name, off, size, digest, *_ = ENTRY.unpack_from(body, HEADER.size+i*ENTRY.size)
             name = name.rstrip(b"\0").decode()
             self.sections[name] = (off, size, digest)
-            if name in ("meta", "tokenizer/tokenizer_config.json", "tokenizer/special_tokens_map.json", *TOKENIZER_SECTIONS):
+            if name in ("meta", "tokenizer/tokenizer_config.json", "tokenizer/special_tokens_map.json", *("tokenizer/" + n for n in TOKENIZER_SECTIONS)):
                 data = body[cursor:cursor+size]
                 if len(data) != size or hashlib.sha256(data).digest() != digest:
                     raise ValueError(f"invalid Keeper metadata section: {name}")

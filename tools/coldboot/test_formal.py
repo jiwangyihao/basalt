@@ -39,3 +39,61 @@ class Formal(unittest.TestCase):
             self.assertEqual(env["BASALT_NATIVE_HOT50"],"1")
             self.assertEqual(env["BASALT_SHARED_POOL_MIB"],"6144")
             self.assertEqual(cmd[cmd.index("--vram-reserve-mib")+1],"1792")
+
+    def test_real_server_launch(self):
+        import socket, subprocess, time, contextlib
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root=Path(tmp); sock=stack.enter_context(socket.socket(socket.AF_UNIX))
+            sock.bind(str(root/"s"));sock.listen()
+            with socket.socket() as port:
+                port.bind(("127.0.0.1",0));number=port.getsockname()[1]
+            route,_=f.stream.build_direct_route(f.direct.TABLE)
+            logical=f.stream.LOGICAL;abi=f.direct.ABI
+            mapping=route.mapping(abi,"1",logical).encode()
+            (root/"map").write_bytes(mapping);sha=lambda b:hashlib.sha256(b).hexdigest()
+            data={"meta":json.dumps({"gguf_kv":{"general.architecture":"deepseek41"}}).encode(),
+                  "tokenizer/vocab.json":b"{}","tokenizer/merges.txt":b"","tokenizer/token_type.json":b"[]","vision/mmproj":b""}
+            header=f.stream.header([(k,65536,len(v),hashlib.sha256(v).digest()) for k,v in data.items()],70000)
+            raw=f"KMeta1 {abi} 1 {route.pin} {sha(mapping)} {logical}\n".encode()+header+b"".join(data.values())
+            (root/"view").write_bytes(raw)
+            meta=dict(abi=abi,gen="1",socket=str(root/"s"),map_path=str(root/"map"),map_sha256=sha(mapping),
+                      meta_view_path=str(root/"view"),meta_view_sha256=sha(raw),source_sha256=route.pin,logical_model=logical)
+            fds=[stack.enter_context(tempfile.TemporaryFile()).fileno() for _ in range(4)]
+            for i,fd in enumerate(fds):os.write(fd,bytes([i+1]))
+            env={k:v for k,v in os.environ.items() if not k.startswith("BASALT_")}
+            env.update(HOME=tmp,BASALT_ENGRAM_SPLIT=":".join(map(str,fds[:3]+[f.split.N,f.split.H,1])),BASALT_ENGRAM_PREFIX=str(fds[3]))
+            stub=root/"engine";stub.write_text("\n".join([
+                "#!"+sys.executable,"import json,os,sys,pathlib",
+                "if '--list-flags' in sys.argv: print(os.environ['FLAGS']);sys.exit()",
+                "if '--version' in sys.argv: print('v1.0.0');sys.exit()",
+                "fds=list(map(int,os.environ['BASALT_ENGRAM_SPLIT'].split(':')[:3]))+[int(os.environ['BASALT_ENGRAM_PREFIX'])]",
+                "assert [os.pread(fd,1,0)[0] for fd in fds]==[1,2,3,4]",
+                "if '--gpu-plan' in sys.argv: print(json.dumps(dict(devices='0',cards=[dict(smi=0,name='fixture')],mode='single',shares=[1])));sys.exit()",
+                "assert sys.argv[1]=='--serve'",
+                "pathlib.Path(__file__).with_name('seen').write_text(json.dumps(sys.argv))"]))
+            stub.chmod(0o700)
+            cfg=dict(port=number,proj_edit=root/"edit",expert_profile=root/"profile")
+            for key in ("proj_edit","expert_profile"):cfg[key].touch()
+            cmd=f.service(cfg,meta,f"/proc/self/fd/{fds[2]}",env);cmd[cmd.index("--engine-bin")+1]=str(stub)
+            env["FLAGS"]=" ".join(x for x in cmd if x.startswith("--"))
+            plain={k:v for k,v in env.items() if not k.startswith("BASALT_")}
+            for overrides,why in [(plain,"file not found"),(dict(env,BASALT_KEEPER_GEN="2"),"invalid Keeper"),
+                                  (dict(env,BASALT_KEEPER_MAP_SHA256="0"*64),"invalid Keeper"),
+                                  ({k:v for k,v in env.items() if k!="BASALT_KEEPER_META_VIEW"},"invalid Keeper"),
+                                  (dict(env,BASALT_KEEPER_META_SHA256="0"*64),"invalid Keeper")]:
+                result=subprocess.run(cmd,cwd=f.BASE,env=overrides,pass_fds=fds,capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,2,result.stderr);self.assertIn(why,result.stderr)
+            wrong=cmd.copy();wrong[wrong.index("--model")+1]=logical+".other"
+            result=subprocess.run(wrong,cwd=f.BASE,env=env,pass_fds=fds,capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,2);self.assertIn("invalid Keeper",result.stderr)
+            with (root/"log").open("w") as log:
+                proc=subprocess.Popen(cmd,cwd=f.BASE,env=env,pass_fds=fds,stdout=log,stderr=log)
+                try:
+                    until=time.monotonic()+8
+                    while proc.poll() is None and not (root/"seen").exists() and time.monotonic()<until:time.sleep(.05)
+                finally:
+                    proc.terminate();proc.wait(timeout=5)
+            self.assertTrue((root/"seen").exists(),(root/"log").read_text()[-1500:])
+            args=json.loads((root/"seen").read_text())
+            for key in ("--model","--ple-file","--proj-edit","--expert-profile","--ple-row-cache","--vram-reserve-mib"):
+                self.assertEqual(args[args.index(key)+1],cmd[cmd.index(key)+1])

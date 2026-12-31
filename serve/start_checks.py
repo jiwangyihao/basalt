@@ -11,6 +11,32 @@ from serve.engine import suspend
 from serve.engine.vision import check_gpu, gpu_text
 
 
+def check_keeper_model(path):
+    """Require the same direct1 map identity as the native reader before bypassing disk."""
+    import hashlib
+    from serve.engine.modelfile import KeeperModel
+    abi = "direct1-73fbc337430e31b78f8c16ecf8495d967557bf4890f6d183c8fd735a4e18fae9"
+    if os.environ.get("BASALT_DIRECT_LAYOUT") != "1" or os.environ["BASALT_KEEPER_ABI"] != abi:
+        raise ValueError("invalid Keeper layout")
+    generation = os.environ["BASALT_KEEPER_GEN"]
+    if not generation or not Path(os.environ["BASALT_KEEPER_SOCKET"]).is_socket():
+        raise ValueError("invalid Keeper generation or socket")
+    from serve.engine.lifeline import engine_fds
+    fields = os.environ["BASALT_ENGRAM_SPLIT"].split(":")
+    if len(fields) != 6 or fields[3:] != ["768022850", "349376260", generation]:
+        raise ValueError("Keeper lease identity mismatch")
+    for fd in engine_fds()["pass_fds"][:4]:
+        if fd < 3 or not os.pread(fd, 1, 0):
+            raise ValueError("unreadable Keeper lease")
+    mapping = Path(os.environ["BASALT_KEEPER_MAP"]).read_bytes()
+    key, _, body = mapping.partition(b"\n")
+    if (key != f"{abi} {generation}".encode() or not body.startswith(os.fsencode(path)+b" ") or
+            hashlib.sha256(mapping).hexdigest() != os.environ["BASALT_KEEPER_MAP_SHA256"] or
+            hashlib.sha256(body).hexdigest() != "d5f126d806c0a3d94227e3dbb481c06f80e191e3651758a449cfd1d1a5691dde"):
+        raise ValueError("Keeper map identity mismatch")
+    KeeperModel(path)
+
+
 def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
@@ -26,7 +52,13 @@ def model_file_problems(settings) -> list[str]:
             where = f' (the "model" key in {Path(m.config).name})'
         else:
             who, where = "model", " (--model)"
-        if os.path.isdir(m.model):
+        if "BASALT_DIRECT_LAYOUT" in os.environ or any(k.startswith("BASALT_KEEPER_") for k in os.environ):
+            try:
+                check_keeper_model(m.model)
+                continue
+            except (KeyError, OSError, ValueError) as exc:
+                why = f"invalid Keeper model: {exc}"
+        elif os.path.isdir(m.model):
             why = f"{m.model} is a directory, not a model file"
         elif not os.path.exists(m.model):
             why = f"file not found: {m.model}"
