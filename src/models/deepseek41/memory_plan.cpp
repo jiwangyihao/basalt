@@ -7,6 +7,8 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/keeper.hpp"
+#include "basalt/platform/direct_layout.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -119,6 +121,25 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0;
         if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
+    }
+    // The Keeper pools are already charged to the sampled free memory. Only
+    // incremental worker allocations belong in CardMemory::used().
+    if (platform::keeper::logical(rfd)) {
+        const auto configured = m.configure_shared_pool(req, true);
+        if (!configured.ok()) { p.why = configured.message; return; }
+        const uint64_t shared = m.kv_pool(0).shared_budget;
+        if (shared) {
+            const auto shape = m.kv_floor_shape(0);
+            c.reserve = uint64_t(m.tiers_.vram_reserve_mib) << 20;
+            c.workspace = shape.after - c.reserve + m.slot_buffer_bytes(0);
+            c.kv = c.kv_full = shared;
+            c.experts = c.experts_full = direct_layout::gpu_count;
+            p.host.experts = direct_layout::cpu_count;
+            const auto room = core::kv_floor_room(c.free, c.free, c.weights + c.workspace + c.reserve);
+            if (p.why.empty()) p.why = core::shared_floor_error(shared, shape.plan.bytes(req.kv_floor), room);
+            p.cards.push_back(c);
+            return;
+        }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);

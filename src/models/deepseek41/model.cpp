@@ -252,6 +252,28 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
+model::Result DsModel::configure_shared_pool(const model::LoadRequest& req, bool mounted) {
+    const bool shared_profile = cards() == 1 && req.kv_floor == 4194304 && context() == 1048576 &&
+                                req.sessions == 16 && mounted;
+    const char* v = std::getenv("BASALT_SHARED_POOL_MIB");
+    if (!v && shared_profile) v = "6144";
+    if (v && std::string(v) != "0") {
+        if (!shared_profile)
+            return {model::Status::Error,"SHARED_POOL requires Keeper, 1 card, 16 slots, context 1048576 and --kv-pool 4194304"};
+        uint64_t mib = 0;
+        const auto end = v + std::strlen(v);
+        const auto parsed = std::from_chars(v, end, mib);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !mib || mib > (UINT64_MAX >> 20))
+            return {model::Status::Error,"Shared pool budget must be a positive integer in MiB or 0 to disable"};
+        auto& p = kv_pool_[0];
+        p.shared_budget = mib << 20;
+        p.reservoir.shared = true;
+        const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 1792, 1536);
+        tiers_.vram_reserve_mib = reserve.mib;
+    }
+    return {};
+}
+
 core::ExpertTierSpec DsModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
@@ -878,33 +900,23 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
+    if (r.ok()) r = configure_shared_pool(req, platform::keeper::logical(experts_fd_));
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
-    }
-    const bool shared_profile = cards() == 1 && req.kv_floor == 4194304 && context() == 1048576 &&
-                                req.sessions == 16 && platform::keeper::logical(tier_spec(0).fd);
-    const char* v = std::getenv("BASALT_SHARED_POOL_MIB");
-    if (!v && shared_profile) v = "6144";
-    if (v && std::string(v) != "0") {
-        if (!shared_profile)
-            return {model::Status::Error,"SHARED_POOL requires Keeper, 1 card, 16 slots, context 1048576 and --kv-pool 4194304"};
-        uint64_t mib = 0;
-        const auto end = v + std::strlen(v);
-        const auto parsed = std::from_chars(v, end, mib);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || !mib || mib > (UINT64_MAX >> 20))
-            return {model::Status::Error,"Shared pool budget must be a positive integer in MiB or 0 to disable"};
-        auto& p = kv_pool_[0];
-        p.shared_budget = mib << 20;
-        p.reservoir.shared = true;
-        const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 1792, 1536);
-        const uint64_t extra = uint64_t(reserve.mib - tiers_.vram_reserve_mib) << 20;
-        tiers_.vram_reserve_mib = reserve.mib;
-        basalt::log::info("basalt deepseek41", "SHARED_POOL reserve_mib=%d", reserve.mib);
-        p.pool.set_budget(p.pool.budget()>extra ? p.pool.budget()-extra : 0);
+        auto& p = kv_pool_[(size_t)c];
+        const uint64_t reserve = uint64_t(tiers_.vram_reserve_mib) << 20;
+        const uint64_t grid = prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk);
+        // The shared tier sizes transient prompt chunks from live free memory at prefill time.
+        const uint64_t keep = p.shared_budget ? kv_floor_shape(c).after : reserve + grid + prefillp::kMargin;
+        p.pool.set_budget(free_b > keep ? free_b - keep : 0);
+        if (p.shared_budget) {
+            basalt::log::info("basalt deepseek41", "SHARED_POOL bytes free=%llu reserve=%llu grid4096=%llu margin=%llu staging=%llu banks=%llu slots=%llu after=%llu budget=%llu shared=%llu",
+                (unsigned long long)free_b, (unsigned long long)reserve, (unsigned long long)grid,
+                (unsigned long long)prefillp::kMargin, (unsigned long long)session_bytes(), (unsigned long long)core::keeper_banks,
+                (unsigned long long)((req.sessions-1)*slot_buffer_bytes(c)),
+                (unsigned long long)keep, (unsigned long long)p.pool.budget(), (unsigned long long)p.shared_budget);
+        }
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
@@ -934,6 +946,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         else sessions.push_back(std::move(s));
     }
     for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
+        if (kv_pool_[(size_t)c].shared_budget) continue; // slots included in keeper_after
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = (uint64_t) (sessions.size() - 1) * slot_buffer_bytes(c);
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
@@ -942,12 +955,20 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && req.kv_floor > 0 && c < cards(); ++c) {
         auto& shared = kv_pool_[(size_t) c];
         if (!shared.seal_floor()) {
-            r = {model::Status::Error, "KV_CAP: invalid floor, ownership or slot budget"};
+            r = {model::Status::Error, "KV_CAP: floor_bytes=" + std::to_string(shared.reservoir.floor_bytes()) +
+                " owned_bytes=" + std::to_string(shared.reservoir.owned_bytes()) + " taken_bytes=" + std::to_string(shared.pool.taken()) +
+                " budget_bytes=" + std::to_string(shared.pool.budget()) + " shared_bytes=" + std::to_string(shared.shared_budget) +
+                " kv_limit_bytes=" + std::to_string(shared.kv_limit)};
             break;
         }
         if (shared.shared_budget) {
             uint64_t avail = 0;
-            if (!card_free(c,avail) || avail < (uint64_t(tiers_.vram_reserve_mib) << 20)) return {model::Status::Error,"SHARED_POOL: VRAM reserve"};
+            if (!card_free(c,avail)) return r;
+            const uint64_t reserve = uint64_t(tiers_.vram_reserve_mib) << 20;
+            basalt::log::info("basalt deepseek41", "SHARED_POOL sealed avail_bytes=%llu reserve_bytes=%llu kv_limit_bytes=%llu",
+                (unsigned long long)avail, (unsigned long long)reserve, (unsigned long long)shared.kv_limit);
+            if (avail < reserve) return {model::Status::Error,"SHARED_POOL: avail_bytes=" + std::to_string(avail) +
+                " reserve_bytes=" + std::to_string(reserve)};
             basalt::log::info("basalt deepseek41","SHARED_POOL budget_mib=%llu kv_limit_mib=%llu gran=%llu",
                 (unsigned long long)(shared.shared_budget>>20),(unsigned long long)(shared.kv_limit>>20),
                 (unsigned long long)shared.reservoir.granule());
@@ -1041,7 +1062,8 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device(0));
         size_t avail=0,total=0;
         if (cudaMemGetInfo(&avail,&total)!=cudaSuccess || avail < (uint64_t(tiers_.vram_reserve_mib) << 20))
-            return {model::Status::Error,"SHARED_POOL: post-attach reserve"};
+            return {model::Status::Error,"SHARED_POOL: post-attach avail_bytes=" + std::to_string(avail) +
+                    " reserve_bytes=" + std::to_string(uint64_t(tiers_.vram_reserve_mib) << 20)};
     }
     return {};
 }

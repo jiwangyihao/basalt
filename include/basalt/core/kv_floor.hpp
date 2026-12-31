@@ -99,6 +99,22 @@ struct KvFloorShape {
 /// The room a floor may take on a card: the pool's `budget`, and the card's `free` memory less `after`, what the start
 /// still places on the card once the floor is held (the expert tier's least placement and what is staged before it),
 /// whichever is less.
+// A mounted tier already owns its permanent experts. Only staging, the two
+// private H2D banks and remaining slot buffers are allocated after the sample.
+constexpr uint64_t keeper_banks = 256ull << 20;
+constexpr uint64_t keeper_after(uint64_t reserve, uint64_t staging, uint64_t slots) {
+    return reserve + staging + keeper_banks + slots;
+}
+
+inline std::string shared_floor_error(uint64_t shared, uint64_t kv, uint64_t room) {
+    if (!shared) return {};
+    if (shared >= (128ull << 20) && kv <= shared - (128ull << 20) && shared <= room) return {};
+    return "SHARED_POOL: " + std::string(shared > room ? "insufficient room" : "KV guarantee does not fit") +
+           " shared_bytes=" + std::to_string(shared) + " (" + std::to_string(shared >> 20) +
+           " MiB) kv_limit_bytes=" + std::to_string(kv) + " room_bytes=" + std::to_string(room) +
+           " (" + std::to_string(double(room) / (1ull << 20)) + " MiB)";
+}
+
 inline uint64_t kv_floor_room(uint64_t budget, uint64_t free, uint64_t after) {
     return std::min(budget, free > after ? free - after : 0);
 }

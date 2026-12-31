@@ -32,6 +32,22 @@ std::function<uint64_t(int64_t)> conv_of(uint64_t row, uint64_t fixed) {
 
 int main() {
     using namespace basalt::core;
+    {   // Direct1: the sampled free bytes already exclude the mounted expert pool.
+        constexpr uint64_t shared = 6144*kMiB, reserve = 1792*kMiB, slots = 15*1024;
+        constexpr uint64_t staging = 32*kMiB; // synthetic staging, not a GPU measurement
+        constexpr uint64_t after = keeper_after(reserve, staging, slots);
+        constexpr uint64_t kv = shared - 128*kMiB;
+        for (uint64_t free : {9216*kMiB, 10240*kMiB, 10752*kMiB, shared+after}) {
+            const auto room = kv_floor_room(free-after, free, after);
+            check(shared_floor_error(shared, kv, room).empty(), "mounted pool fits");
+            check(free-shared-staging-keeper_banks-slots >= reserve, "reserve survives seal");
+        }
+        const auto short_room = kv_floor_room(shared, shared+after-1, after);
+        const auto why = shared_floor_error(shared, kv, short_room);
+        check(short_room > kv && has(why, "room_bytes=6442450943"), "one byte short despite KV fit");
+        check(!shared_floor_error(shared, kv+1, shared).empty(), "retain shared KV guard");
+        check(!shared_floor_error(shared, kv, shared-slots).empty(), "recheck reduced budget");
+    }
     {   // the room: the pool's budget, or the card's free memory less what is placed after the floor, whichever is less
         check(kv_floor_room(100, 500, 50) == 100, "the budget bounds the room");
         check(kv_floor_room(1000, 500, 450) == 50, "what the tier needs after the floor bounds the room");

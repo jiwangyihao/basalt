@@ -172,6 +172,12 @@ int main() {
         const auto budget = workspace_bytes(flash, 8192) + kMargin;
         CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
         CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+        constexpr uint64_t reserve = 1792ull << 20;
+        const auto live = reserve + chunk_bytes(flash, 4096, 32000) - 1;
+        const auto fit = plan_chunk(flash, live, reserve, 32000);
+        CHECK(fit.chunk > 0 && fit.chunk < 4096);
+        CHECK(live - chunk_bytes(flash, fit.chunk, 32000) >= reserve);
+        CHECK(plan_chunk(flash, reserve, reserve, 32000).chunk == 0);
     }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk

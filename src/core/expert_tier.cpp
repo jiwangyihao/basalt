@@ -992,7 +992,7 @@ bool ExpertTier::mount_experts(std::string& err) {
     if (s_.host.ram_only) s_.host.ram_only();
     basalt::log::info(s_.area.c_str(), "Keeper experts: GPU %zu, RAM %zu, file 0", gpu, mounted_.size() - gpu);
     // Keeper owns all permanent slots. Only the two worker-local banks are writable.
-    constexpr size_t bank = 128ull << 20;
+    constexpr size_t bank = keeper_banks / 2;
     const uint64_t reserve = s_.shared_pages ? (1536ull << 20) : (5ull << 30);
     const uint64_t floor = std::max<uint64_t>(free_floor_, reserve) + (192ull << 20);
     size_t avail = 0, total = 0;

@@ -220,6 +220,7 @@ public:
     /// start holds and --gpu-plan lays out: a conversation maps a session's fixed region of the card's pool and its
     /// kv-source layers' compressed rows; the expert tier, opened after it, keeps its least placement beside the staging.
     core::KvFloorShape kv_floor_shape(int card) const;
+    model::Result configure_shared_pool(const model::LoadRequest& req, bool mounted);
     /// What card `card`'s expert tier leaves free beside its slots (ExpertTier::Reserve).
     core::ExpertTier::Reserve tier_reserve(int card) const;
     /// What card `card`'s expert tier is told of this model's experts and flags (its host buffers are `prompt_host()`).

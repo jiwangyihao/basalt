@@ -47,14 +47,23 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
     const std::string& label = shape.label;
     shared.kv_limit = plan.bytes(floor);
     const uint64_t floor_bytes = shared.shared_budget ? shared.shared_budget : shared.kv_limit;
-    if (shared.shared_budget && shared.kv_limit + (128ull<<20) > floor_bytes) { err = "SHARED_POOL: KV guarantee does not fit"; return false; }
+
     if (floor == 0 || floor_bytes == 0) return true;
     size_t free_b = 0, total_b = 0;
-    gpu_mem_info(&free_b, &total_b);
+    if (gpu_mem_info(&free_b, &total_b) != cudaSuccess) { err = "KV_CAP: free memory query failed"; return false; }
     // pages the reservoir already has (a model that opened it and backed cells while loading) are part of the floor
     const uint64_t room = kv_floor_room(budget, (uint64_t) free_b + shared.reservoir.owned_bytes(), shape.after);
     shared.floor_asked = floor;
     shared.floor_card = {label, plan, room};
+    if (shared.shared_budget) {
+        err = shared_floor_error(shared.shared_budget, shared.kv_limit, room);
+        if (!err.empty()) {
+            err += " free_bytes=" + std::to_string(free_b) + " budget_bytes=" + std::to_string(budget) +
+                   " after_bytes=" + std::to_string(shape.after);
+            shared.floor_card.plan.conv = shared.floor_card.plan.first = nullptr;
+            return false;
+        }
+    }
     if (floor_bytes > room) {
         if (defer) return true;   // check_kv_floors refuses it, with the slots' buffers counted
         err = kv_floor_refusal(floor, {shared.floor_card});
@@ -66,7 +75,8 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
     std::string why;
     if (!shared.hold_floor(floor_bytes, why)) {
         err = card_prefix(label) + "--kv-pool " + kv_floor_text(floor) + ": the card could not give the " +
-              std::to_string(floor_bytes >> 20) + " MiB of KV held from start (" + why + ")";
+              std::to_string(floor_bytes >> 20) + " MiB of KV held from start (" + why + ") requested_bytes=" +
+              std::to_string(floor_bytes) + " room_bytes=" + std::to_string(room);
         return false;
     }
     basalt::log::info("basalt kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
@@ -75,6 +85,7 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
 }
 
 bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
+    err.clear();
     std::vector<KvFloorCard> rooms;
     int64_t floor = 0;
     for (const KvFloorCheck& c : cards) {
@@ -83,9 +94,13 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
         KvFloorCard k = c.shared->floor_card;
         const uint64_t budget = c.shared->pool.budget(), left = budget > c.unmapped ? budget - c.unmapped : 0;
         k.room = std::min(k.room, left);
+        if (err.empty()) err = shared_floor_error(c.shared->shared_budget, c.shared->kv_limit, k.room);
+        if (err.empty() && c.shared->shared_budget && c.shared->reservoir.floor_bytes() != c.shared->shared_budget)
+            err = "SHARED_POOL: held_bytes=" + std::to_string(c.shared->reservoir.floor_bytes()) +
+                  " shared_bytes=" + std::to_string(c.shared->shared_budget);
         rooms.push_back(std::move(k));
     }
-    err = kv_floor_refusal(floor, rooms);
+    if (err.empty()) err = kv_floor_refusal(floor, rooms);
     for (const KvFloorCheck& c : cards)
         if (c.shared) c.shared->floor_card.plan.conv = c.shared->floor_card.plan.first = nullptr;   // its captures live only through the start
     return err.empty();

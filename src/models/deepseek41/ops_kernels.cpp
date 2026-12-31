@@ -544,7 +544,12 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
         return n;
     };
     // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
-    s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
+    if (kv_pool_[(size_t) card].shared_budget) {
+        const uint64_t slots = uint64_t(sessions() - 1) * slot_buffer_bytes(card);
+        s.after = core::keeper_after(uint64_t(tiers_.vram_reserve_mib) << 20, session_bytes(), slots);
+    } else {
+        s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
+    }
     return s;
 }
 
