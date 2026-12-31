@@ -20,14 +20,13 @@ def build(c, target, layout, bits_path, cold, block=262144):
     c.check(bits_path.stat().st_size == (n+7)//8, "mask size")
     fs = os.statvfs(root)
     c.check(fs.f_bavail*fs.f_frsize >= max(size, c.disk_bytes(count)) + (128<<20), "bucket disk headroom")
-    admit(c.EXTRA, 4096)
+    admit(c.EXTRA+c.snapshot_bytes(n,h), 4096)
     bits = bits_path.read_bytes()
-    c.preflight(layout, bits, n, h)
     mask = np.frombuffer(bits, np.uint8)
-    with ExitStack() as stack, cold.open("rb") as src, c.atomic_output(target, size) as dst:
+    with ExitStack() as stack, c.preflight(layout,bits,n,h) as snapshot, cold.open("rb") as src, c.atomic_output(target, size) as dst:
         before = os.fstat(src.fileno())
         c.check(before.st_size == size, "original cold size")
-        buckets = c.Buckets(stack, root, layout, n, h)
+        buckets = c.Buckets(stack, root, layout, n, h, snapshot)
         # A single sequential source pass, even when a logical block splits a page.
         tail = np.empty((0,144), np.uint8)
         for start in range(0, n, block):

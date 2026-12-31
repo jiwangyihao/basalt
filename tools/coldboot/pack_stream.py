@@ -22,7 +22,7 @@ def room(path,needed):
     fs=os.statvfs(path);check(fs.f_bavail*fs.f_frsize>=needed,"disk safety floor")
 
 
-def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA, reserve=8192*MIB,
+def assemble(stack, src, bits, root, gen, *, cold_layout, snapshot=None, n=N, h=H, expected=SHA, reserve=8192*MIB,
              warm_floor=4096, fail=lambda _:None):
     start=time.monotonic()
     check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
@@ -37,6 +37,13 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
     extra = cl.EXTRA if reorder else 0
     budget = max(size, cl.disk_bytes(n-h)) if reorder else size
     before=admit(ds+hs+extra,warm_floor)
+    if reorder and snapshot is None:
+        snapshot = stack.enter_context(cl.preflight(cold_layout,bits,n,h))
+        admit(ds+hs+extra,warm_floor)
+        mask_pin = cl.MASK_PIN
+    else:
+        mask_pin = hashlib.sha256(bits).hexdigest()
+        if reorder: check(mask_pin == cl.MASK_PIN, "Hot50 mask changed")
     root.mkdir(exist_ok=True)
     lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY)
     stack.callback(os.close,lock)
@@ -50,7 +57,7 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
             out.rmdir()
             syncdir(root)
     stack.callback(discard_partial)
-    buckets = cl.Buckets(stack, out, cold_layout, n, h) if reorder else None
+    buckets = cl.Buckets(stack, out, cold_layout, n, h, snapshot) if reorder else None
     df,dm=segment(stack,"native-hot50",ds+hs)
     hf=os.dup(df);stack.callback(os.close,hf)
     pf,pm=segment(stack,"prefix",4096)
@@ -157,7 +164,7 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
                 directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
                 hash_bytes_total=hash_bytes,payload_bytes_total=320+n*144,
                 available_before=before,available_after=after,source=digest.hexdigest(),
-                sha256=digest.hexdigest(),mask_sha256=hashlib.sha256(bits).hexdigest(),
+                sha256=digest.hexdigest(),mask_sha256=mask_pin,
                 read_block_s=read_seconds,stream_s=write_done-start,total_s=time.monotonic()-start)
     publish(ok,record);syncdir(root)
     return record,dict(BASALT_ENGRAM_SPLIT=f"{df}:{hf}:{C}:{n}:{h}:{gen}",
@@ -174,11 +181,16 @@ def main():
     parser.add_argument("--reserve-mib",type=int,default=8192)
     parser.add_argument("--warm-floor-mib",type=int,default=4096)
     parser.add_argument("--cold-layout",type=json.loads,required=True)
+    parser.add_argument("--verified-slots-fd",type=int)
     args=parser.parse_args()
     check(not os.path.lexists(args.hold),"fresh socket required")
     with contextlib.ExitStack() as st:
+        snapshot = None
+        if args.verified_slots_fd is not None:
+            check(args.cold_layout["kind"] == "reordered", "unexpected map fd")
+            snapshot = st.enter_context(os.fdopen(args.verified_slots_fd,"rb",buffering=0))
         record,env,_=assemble(st,sys.stdin.buffer,args.mask.read_bytes(),args.root,args.gen,
-                              cold_layout=args.cold_layout,reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
+                              cold_layout=args.cold_layout,snapshot=snapshot,reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
         print(json.dumps(record),flush=True)
         os.environ.update(env)
         hold(args.hold)

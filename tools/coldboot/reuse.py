@@ -64,9 +64,8 @@ def check_resident(fd, total):
         check(residency(view) == total, "Hot50 not resident")
 
 
-def walk(view, bits, n, h, layout, mode):
+def walk(view, bits, n, h, layout, mode, snapshot):
     hot = cold = 0
-    digest = hashlib.sha256()
     seen = np.zeros(n-h, np.bool_) if mode == "verify" else None
     for start in range(0, n, 1 << 20):
         count = min(1 << 20, n-start)
@@ -84,10 +83,7 @@ def walk(view, bits, n, h, layout, mode):
             if original:
                 values = np.arange(cold, cold+len(idx), dtype="<u4")
             else:
-                block = np.fromfile(layout["stream"], "<u4", count)
-                check(len(block)==count and np.all(block[mask]==cl.HOT) and np.all(block[idx]<n-h), "map changed")
-                digest.update(block)
-                values = block[idx]
+                values = cl.slots(snapshot,cold,len(idx))
             np.ndarray((count,), "<u4", buffer=view, offset=start*4)[idx] = values
         else:
             values = slots[idx]
@@ -96,16 +92,13 @@ def walk(view, bits, n, h, layout, mode):
             if original:
                 check(np.array_equal(values,np.arange(cold,cold+len(idx))), "original cold order")
             else:
-                normal = slots.copy(); normal[mask] = cl.HOT
-                digest.update(normal)
+                check(np.array_equal(values,cl.slots(snapshot,cold,len(idx))), "cold snapshot mismatch")
         cold += len(idx)
     check(hot == h, "hot cardinality")
     if mode == "verify": check(cold == n-h and seen.all(), "cold coverage")
-    if mode != "before" and layout["kind"] == "reordered":
-        check(digest.hexdigest() == layout["sha256"], "map digest changed")
 
 
-def rewrite(d, hfd, bits, layout, n, h):
+def rewrite(d, hfd, bits, layout, n, h, snapshot=None):
     directory = up(n*4)
     total = directory + up(h*144)
     st = os.fstat(d)
@@ -114,13 +107,12 @@ def rewrite(d, hfd, bits, layout, n, h):
     cl.validate_config(layout)
     check_resident(d,total)
     with mmap.mmap(d,directory,access=mmap.ACCESS_WRITE) as view:
-        walk(view,bits,n,h,layout,"before")
+        walk(view,bits,n,h,layout,"before",snapshot)
         if layout["kind"] == "reordered":
-            with open(layout["path"],"rb") as f:
-                walk(view,bits,n,h,dict(layout,stream=f),"write")
-                check(not f.read(1), "extra map bytes")
-        else:
-            walk(view,bits,n,h,layout,"write")
-        walk(view,bits,n,h,layout,"verify")
+            check(snapshot is not None, "missing verified slots")
+            cl.validate_snapshot(snapshot,layout,n,h)
+        walk(view,bits,n,h,layout,"write",snapshot)
+        walk(view,bits,n,h,layout,"verify",snapshot)
+        if snapshot is not None: cl.validate_snapshot(snapshot,layout,n,h)
     check_resident(d,total)
     return dict(hot_inode=st.st_ino,hot_device=st.st_dev,hot_resident=total,cold_slots=n-h)

@@ -91,14 +91,13 @@ def preflight(c):
     for name in ("expert_profile", "proj_edit", "mask", "table"):
         check(c[name].is_file() and c[name].stat().st_size, name)
     check(c["mask"].stat().st_size == (split.N+7)//8, "bitmap size")
-    cl.preflight(c["cold_layout"], c["mask"].read_bytes())
     check(hashlib.sha256(c["table"].read_bytes()).hexdigest() == direct.TABLE_PIN, "expert table")
     for sock in (c["root"]/"keeper/s", c["root"]/"hot.sock"):
         check(len(os.fsencode(sock)) < 108, "shorter state root required")
     check_idle(c["port"])
     plan = json.loads(subprocess.check_output(PY+[str(KEEP/"direct.py"), "--plan-only", "--table", str(c["table"])], cwd=BASE))
     check(plan["pools"] == POOLS and plan["abi"] == direct.ABI, "wrong direct plan")
-    return plan
+    return plan, cl.preflight(c["cold_layout"], c["mask"].read_bytes())
 
 
 def hash_budget(meta, rec):
@@ -149,7 +148,7 @@ def buffer_budget(c):
     # Include HTTP scratch, Keeper receive buffers, metadata and packer work.
     direct = stream.direct_budget(c.get("workers",28))
     engram = c.get("engram_workers",12)*stream.MAX
-    return direct + engram + 4*stream.MAX + split.WORK + (cl.EXTRA if c["cold_layout"]["kind"] == "reordered" else 0)
+    return direct + engram + 4*stream.MAX + split.WORK + (cl.EXTRA + cl.snapshot_bytes() if c["cold_layout"]["kind"] == "reordered" else 0)
 
 
 def receipt_progress(directory, start, done, finished=None):
@@ -240,7 +239,8 @@ def reuse_pools(c, cold_file):
         check(str(old["generation"]) == str(c["gen"]) and old["port"] == c["port"], "generation/port mismatch")
         check(hot.is_socket() and (directory/"s").is_socket(), "missing pool sockets")
         check_idle(c["port"])
-        plan = preflight(c)
+        plan, snapshot = preflight(c)
+        if snapshot is not None: stack.callback(snapshot.close)
         meta = json.loads((directory/"stream_meta.json").read_text())
         rec = json.loads((store/"verified.json").read_text())
         validate_meta(meta,plan,directory,c["gen"])
@@ -277,7 +277,8 @@ def reuse_pools(c, cold_file):
                 check_idle(c["port"])
                 reuse.quiescent(d,pids["hot"])
                 report.update(stage="directory",cold_inode=info.st_ino,cold_device=info.st_dev); save()
-                report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H))
+                report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H,snapshot))
+                if snapshot is not None: snapshot.close()
                 env["BASALT_ENGRAM_SPLIT"]=f"{d}:{h}:{target}:{split.N}:{split.H}:{c['gen']}"
                 inherited=[d,h,target,prefix]
                 if env.get("BASALT_TELEMETRY_TOKEN_FD"): inherited.append(int(env["BASALT_TELEMETRY_TOKEN_FD"]))
@@ -348,10 +349,12 @@ def run(c):
         with (root/(name+".log")).open("ab") as log:
             proc=subprocess.Popen(args,cwd=BASE,stdout=log,stderr=log,**kwargs)
         children[name]=proc;report["pids"][name]=proc.pid;save();return proc
+    snapshot=None
     monitor=threading.Thread(target=sample,daemon=True)
     try:
         with stage("preflight"):
-            plan=preflight(c);samples.append(resources(root));admit(c,samples[0]);report["initial"]=samples[0]
+            samples.append(resources(root));admit(c,samples[0]);report["initial"]=samples[0]
+            plan,snapshot=preflight(c)
         monitor.start()
         with stage("keeper"):
             spawn("keeper",[str(KEEP/"keeper-standalone"),str(directory/"s"),direct.ABI,gen,"cuda",*plan["keeper_args_shared_file"]],env=env)
@@ -364,9 +367,12 @@ def run(c):
             loader=spawn("loader",PY+[str(KEEP/"direct.py"),"--directory",str(directory),"--gen",gen,
                              "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
             # Both children are live before the first Engram range is fetched.
+            inherited_map = () if snapshot is None else (snapshot.fileno(),)
+            map_args = [] if snapshot is None else ["--verified-slots-fd",str(snapshot.fileno())]
             proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
-                       "--cold-layout",json.dumps(c["cold_layout"]),"--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
-                       env=env,stdin=subprocess.PIPE)
+                       *map_args,"--cold-layout",json.dumps(c["cold_layout"]),"--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
+                       env=env,stdin=subprocess.PIPE,pass_fds=inherited_map)
+            if snapshot is not None: snapshot.close()
             def progress(done):
                 nonlocal hot_bytes
                 hot_bytes = done
@@ -408,6 +414,7 @@ def run(c):
         report["failure"]=type(exc).__name__;raise
     finally:
         stop.set()
+        if snapshot is not None: snapshot.close()
         if monitor.is_alive():monitor.join()
         terminate_owned(children,keep)
         report["detached"]=keep

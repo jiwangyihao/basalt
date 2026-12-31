@@ -33,7 +33,7 @@ class Reorder(unittest.TestCase):
         pins.start(); self.addCleanup(pins.stop)
 
     def check_map(self):
-        cl.preflight(self.layout, self.bits, self.n, self.h)
+        cl.preflight(self.layout, self.bits, self.n, self.h).close()
 
     def test_invalid(self):
         self.check_map()
@@ -47,7 +47,7 @@ class Reorder(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, code): self.check_map()
         slots = self.slots.copy(); slots[a],slots[b] = slots[b],slots[a]; slots.tofile(self.path)
         with self.assertRaisesRegex(ValueError,"digest"): self.check_map()
-        cl.preflight(dict(self.layout,sha256=hashlib.sha256(slots).hexdigest()),self.bits,self.n,self.h)
+        cl.preflight(dict(self.layout,sha256=hashlib.sha256(slots).hexdigest()),self.bits,self.n,self.h).close()
         self.path.write_bytes(b"x")
         with self.assertRaisesRegex(ValueError,"size"): self.check_map()
 
@@ -107,7 +107,11 @@ class Reorder(unittest.TestCase):
         with patch.object(os,"fdatasync",side_effect=OSError("sync")):
             with self.assertRaisesRegex(OSError,"sync"): run()
         self.assertEqual(set(self.root.iterdir()),before)
-        with patch.object(os,"pread",side_effect=AssertionError("readback")), \
+        pread = os.pread
+        def snapshot_only(fd,n,offset):
+            self.assertTrue(os.readlink(f"/proc/self/fd/{fd}").startswith("/memfd:verified-cold-slots"))
+            return pread(fd,n,offset)
+        with patch.object(os,"pread",side_effect=snapshot_only), \
              patch.object(os,"fdatasync",wraps=os.fdatasync) as sync:
             self.assertEqual(run(),hashlib.sha256(reference).hexdigest())
             sync.assert_called_once()
@@ -117,7 +121,8 @@ class Reorder(unittest.TestCase):
 
     def test_bucket_payload_corruption(self):
         with contextlib.ExitStack() as stack:
-            buckets = cl.Buckets(stack,self.root,self.layout,self.n,self.h)
+            snapshot = cl.preflight(self.layout,self.bits,self.n,self.h)
+            buckets = cl.Buckets(stack,self.root,self.layout,self.n,self.h,snapshot)
             rows = np.zeros((self.n,144), np.uint8)
             buckets.stage(rows,np.flatnonzero(~self.mask),None)
             f = buckets.files[0]
@@ -147,14 +152,36 @@ class Reorder(unittest.TestCase):
                         expected=hashlib.sha256(raw).hexdigest(),reserve=0,fail=fail)
         self.assertFalse((self.root/"gen-1").exists())
 
+    def test_single_pass_sealed_snapshot(self):
+        import subprocess, sys
+        actual = np.fromfile
+        reads = []
+        def count(f, *args, **kwargs):
+            block = actual(f,*args,**kwargs)
+            if os.path.samestat(os.fstat(f.fileno()),self.path.stat()): reads.append(block.nbytes)
+            return block
+        with patch.object(np,"fromfile",count), contextlib.ExitStack() as stack:
+            snap = stack.enter_context(cl.preflight(self.layout,self.bits,self.n,self.h))
+            fd = snap.fileno()
+            with self.assertRaises(PermissionError): os.pwrite(fd,b"x",cl.HEADER.size)
+            with self.assertRaises(PermissionError): os.ftruncate(fd,0)
+            code = "import os,sys;f=int(sys.argv[1]);assert len(os.pread(f,4,int(sys.argv[2])))==4"
+            subprocess.run([sys.executable,"-B","-c",code,str(fd),str(cl.HEADER.size)],pass_fds=(fd,),check=True)
+            buckets = cl.Buckets(stack,self.root,self.layout,self.n,self.h,snap)
+            buckets.stage(np.zeros((self.n,144),np.uint8),np.flatnonzero(~self.mask),None)
+            with tempfile.TemporaryFile() as dst: buckets.finish(dst,lambda _:None)
+            self.assertTrue(snap.closed)
+        self.assertEqual(sum(reads),self.n*4)
+
     def test_changed_after_preflight(self):
-        self.check_map()
+        snapshot = cl.preflight(self.layout,self.bits,self.n,self.h)
+        self.addCleanup(snapshot.close)
         a,b = np.flatnonzero(~self.mask)[:2]
         self.slots[a], self.slots[b] = self.slots[b], self.slots[a]
         self.slots.tofile(self.path)
         raw = b"GGUF" + bytes(316+self.n*144)
         with self.assertRaisesRegex(ValueError,"changed after preflight"), contextlib.ExitStack() as stack:
-            ps.assemble(stack,io.BytesIO(raw),self.bits,self.root,2,n=self.n,h=self.h,cold_layout=self.layout,
+            ps.assemble(stack,io.BytesIO(raw),self.bits,self.root,2,n=self.n,h=self.h,cold_layout=self.layout,snapshot=snapshot,
                         expected=hashlib.sha256(raw).hexdigest(),reserve=0)
         self.assertFalse((self.root/"gen-2").exists())
 
@@ -204,7 +231,7 @@ class Reorder(unittest.TestCase):
             (self.root/"receipt.json").write_text(old)
             st.enter_context(patch.multiple(formal.split,N=self.n,H=self.h,SHA=sha))
             st.enter_context(patch.multiple(formal,POOLS={"cpu":4096},COLD=rec["size"],HOT=rec["mapped_bytes"],SOURCE=len(raw)))
-            st.enter_context(patch.object(formal,"preflight",side_effect=lambda cfg: cl.preflight(cfg["cold_layout"],self.bits,self.n,self.h)))
+            st.enter_context(patch.object(formal,"preflight",side_effect=lambda cfg: ({},cl.preflight(cfg["cold_layout"],self.bits,self.n,self.h))))
             st.enter_context(patch.object(formal,"validate_meta"))
             class Done(Exception): pass
             def stop_after_ready(_):
@@ -236,7 +263,6 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
                     e={};lease.receive(sock,1,owner=worker.pid,env=e)
                     a,b,c=map(int,e["BASALT_ENGRAM_SPLIT"].split(":")[:3])
                     for fd in (a,b,c,int(e["BASALT_ENGRAM_PREFIX"])):arm.callback(os.close,fd)
-                    cl.preflight(layout,self.bits,self.n,self.h)
                     receipt=record
                     self.assertEqual(receipt["hot_inode"],inode)
                     self.assertEqual(os.pread(b,len(payload),rec["directory_bytes"]),payload)
