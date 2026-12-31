@@ -305,7 +305,7 @@ def reuse_pools(c, cold_file):
                 info=os.fstat(target)
                 check(stat.S_ISREG(info.st_mode) and info.st_size==COLD, "target cold geometry")
                 same=os.path.samestat(info,os.fstat(original))
-                # Older verified.json predates explicit layout and was always original.
+                report["cold_proof"] = reuse.verify_pair(root,rec,original,target,layout)
                 source_pin = rec.get("layout_sha256")
                 check((rec.get("cold_layout","original") == "original") == (source_pin is None), "invalid source layout receipt")
                 check(same == (source_pin == layout.get("sha256")), "cold arm inode mismatch")
@@ -315,6 +315,7 @@ def reuse_pools(c, cold_file):
                 report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H,snapshot))
                 if snapshot is not None: snapshot.close()
                 env["BASALT_ENGRAM_SPLIT"]=f"{d}:{h}:{target}:{split.N}:{split.H}:{c['gen']}"
+                check(cl.identity(os.fstat(target))==cl.identity(info), "cold target changed")
                 inherited=[d,h,target,prefix]
                 check_idle(c["port"])
                 with telemetry_fds(c,env) as extra, (root/"serve.log").open("ab") as log:

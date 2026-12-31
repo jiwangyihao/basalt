@@ -159,7 +159,7 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, snapshot=None, n=N, h=
     after=admit(0,warm_floor)
     dm.close();pm.close()
     record=dict(schema="native-hot50",gen=gen,n=n,h=h,mode=0,size=size,cold_bytes=size,
-                cold_sha256=output_sha,cold_layout=cold_layout["kind"],layout_sha256=cold_layout.get("sha256"),
+                cold_identity=list(cl.identity(os.fstat(C))),cold_sha256=output_sha,cold_layout=cold_layout["kind"],layout_sha256=cold_layout.get("sha256"),
                 bucket_bytes=buckets.written if buckets else 0,hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
                 directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
                 hash_bytes_total=hash_bytes,payload_bytes_total=320+n*144,

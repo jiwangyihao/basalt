@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build a separate ABBA arm from an immutable original cold table."""
 import argparse
+import hashlib
+import cold_proof
 from contextlib import ExitStack
 import json
 import os
@@ -10,8 +12,10 @@ import cold_layout
 from split import admit
 
 
-def build(c, target, layout, bits_path, cold, block=262144):
+def build(c, target, layout, bits_path, cold, *, runtime, block=262144):
     root = target.parent
+    secret = cold_proof.key(runtime)
+    source_hash = hashlib.sha256()
     n, h = c.N, c.H
     count = n-h
     size = ((count+27)//28)*4096
@@ -26,6 +30,10 @@ def build(c, target, layout, bits_path, cold, block=262144):
     with ExitStack() as stack, c.preflight(layout,bits,n,h) as snapshot, cold.open("rb") as src, c.atomic_output(target, size) as dst:
         before = os.fstat(src.fileno())
         c.check(before.st_size == size, "original cold size")
+        record = json.loads(cold.with_name("verified.json").read_bytes())
+        c.check(record["cold_layout"] == "original" and record["layout_sha256"] is None and
+                record["mask_sha256"] == c.MASK_PIN and record["cold_identity"] == list(c.identity(before)),
+                "unverified original cold source")
         buckets = c.Buckets(stack, root, layout, n, h, snapshot)
         # A single sequential source pass, even when a logical block splits a page.
         tail = np.empty((0,144), np.uint8)
@@ -42,6 +50,7 @@ def build(c, target, layout, bits_path, cold, block=262144):
                 pages = (need+27)//28
                 batch = np.fromfile(src, np.uint8, pages*4096)
                 c.check(len(batch) == pages*4096, "short original cold read")
+                source_hash.update(batch)
                 data = batch.reshape(-1,4096)[:,:4032].reshape(-1,144)
                 rows[plain[used:]] = data[:need]
                 tail = data[need:].copy()
@@ -52,6 +61,7 @@ def build(c, target, layout, bits_path, cold, block=262144):
                 (after.st_size, after.st_mtime_ns, after.st_ctime_ns), "source changed")
         del rows
         digest = buckets.finish(dst, lambda _: None)
+        cold_proof.attach(dst.fileno(),secret,before,source_hash.hexdigest(),layout,digest)
     print(f"OK path={target} bytes={size} sha256={digest}", flush=True)
     return digest
 
@@ -66,4 +76,4 @@ if __name__ == "__main__":
     layout = cfg["cold_layout"]
     cold_layout.validate_config(layout)
     layout["path"] = str((release/layout["path"]).resolve(strict=True))
-    build(cold_layout, args.target, layout, release/cfg["mask"], args.cold)
+    build(cold_layout, args.target, layout, release/cfg["mask"], args.cold,runtime=release/cfg["root"])

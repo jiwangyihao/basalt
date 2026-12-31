@@ -18,6 +18,8 @@ class Reorder(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        key=self.root/"cold-proof.key"
+        key.write_bytes(os.urandom(32)); key.chmod(0o600)
         self.path = self.root / "map"
         rng = np.random.default_rng(12631)
         self.n = 131101
@@ -103,7 +105,7 @@ class Reorder(unittest.TestCase):
         before = set(self.root.iterdir())
         def run():
             with patch.multiple(cl,N=self.n,H=self.h):
-                return builder.build(cl,target,self.layout,bits,source,block=4096)
+                return builder.build(cl,target,self.layout,bits,source,runtime=self.root,block=4096)
         with patch.object(os,"fdatasync",side_effect=OSError("sync")):
             with self.assertRaisesRegex(OSError,"sync"): run()
         self.assertEqual(set(self.root.iterdir()),before)
@@ -194,14 +196,20 @@ class Reorder(unittest.TestCase):
         with contextlib.ExitStack() as st:
             rec, env, fds = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"store",1,
                 n=self.n,h=self.h,expected=sha,cold_layout=original,reserve=0)
-            _,_,other = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"other",2,
-                n=self.n,h=self.h,expected=sha,cold_layout=self.layout,reserve=0)
+            import build_reordered as builder
+            mask=self.root/"bits"; mask.write_bytes(self.bits)
             alt = self.slots.copy()
             alt[~self.mask] = alt[~self.mask][::-1]
             alt.tofile(self.root/"alternate")
             layout2 = dict(self.layout, path=str(self.root/"alternate"), sha256=hashlib.sha256(alt).hexdigest())
-            _,_,third = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"second",3,
-                n=self.n,h=self.h,expected=sha,cold_layout=layout2,reserve=0)
+            def external(name,layout):
+                path=self.root/name
+                path.parent.mkdir(parents=True)
+                with patch.multiple(cl,N=self.n,H=self.h):
+                    builder.build(cl,path,layout,mask,self.root/"store/gen-1/cold.bin",runtime=self.root)
+                return (None,None,st.enter_context(path.open("rb")).fileno())
+            other=external("other/gen-2/cold.bin",self.layout)
+            third=external("second/gen-3/cold.bin",layout2)
             d=fds[0]; inode=os.fstat(d).st_ino
             payload=os.pread(d,self.h*144,rec["directory_bytes"])
             initial=os.pread(d,rec["directory_bytes"],0)
@@ -216,7 +224,7 @@ class Reorder(unittest.TestCase):
             server=st.enter_context(socket.socket(socket.AF_UNIX))
             server.bind(str(keeper/"s")); server.listen(4); server.settimeout(10)
             def mounts():
-                for _ in range(4):
+                for _ in range(6):
                     with server.accept()[0] as conn:
                         line=conn.recv(512).strip()
                         socket.send_fds(conn,[b"OK "+line+b" memfd 4096 4096\n"],[fds[3]])
@@ -245,7 +253,9 @@ class Health(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b'{"loaded":true}')
 http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
 """
-            for layout,cold in ((original,fds[2]),(self.layout,other[2]),(layout2,third[2]),(original,fds[2])):
+            interrupted=False
+            for layout,cold in ((original,fds[2]),(self.layout,other[2]),(layout2,third[2]),
+                                (layout2,third[2]),(original,fds[2])):
                 cfg=dict(root=self.root,port=number,gen=1,mask=mask,cold_layout=layout)
                 path=self.root/{fds[2]:"store/gen-1/cold.bin",other[2]:"other/gen-2/cold.bin",third[2]:"second/gen-3/cold.bin"}[cold]
                 def command(c,m,target,env):
@@ -254,6 +264,18 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
                 def watch(children):
                     alive(children);stop_after_ready(children)
                 with patch.object(formal,"service",side_effect=command),patch.object(formal,"ensure_alive",side_effect=watch):
+                    if cold==third[2] and not interrupted:
+                        interrupted=True
+                        def interrupt(fd,*args):
+                            row=int(np.flatnonzero(~self.mask)[0])
+                            os.pwrite(fd,bytes(4),4*row)
+                            raise InterruptedError
+                        with patch.object(reuse,"rewrite",side_effect=interrupt):
+                            with self.assertRaises(InterruptedError): formal.reuse_pools(cfg,path)
+                        self.assertFalse(json.loads((self.root/"reload_receipt.json").read_text())["loaded"])
+                        cfg=dict(cfg,cold_layout=self.layout)
+                        path=self.root/"other/gen-2/cold.bin"
+                        cold=other[2]
                     with self.assertRaises(Done):formal.reuse_pools(cfg,path)
                 self.assertEqual((self.root/"receipt.json").read_text(),old)
                 record=json.loads((self.root/"reload_receipt.json").read_text())

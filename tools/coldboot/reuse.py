@@ -1,5 +1,6 @@
 """Quiescent Hot50 directory replacement; never map the hot payload writable."""
 import hashlib
+import cold_proof
 import mmap
 import os
 import socket
@@ -96,6 +97,16 @@ def walk(view, bits, n, h, layout, mode, snapshot):
         cold += len(idx)
     check(hot == h, "hot cardinality")
     if mode == "verify": check(cold == n-h and seen.all(), "cold coverage")
+
+
+def verify_pair(root, rec, original, target, layout):
+    source = os.fstat(original)
+    check(rec.get("cold_identity") == list(cl.identity(source)), "unverified leased cold identity")
+    if os.path.samestat(source,os.fstat(target)):
+        check(rec.get("layout_sha256") == layout.get("sha256"), "leased layout mismatch")
+        return None
+    check(rec.get("cold_layout")=="original" and layout["kind"]=="reordered", "original source required")
+    return cold_proof.verify(target,root,source,layout)
 
 
 def rewrite(d, hfd, bits, layout, n, h, snapshot=None):
