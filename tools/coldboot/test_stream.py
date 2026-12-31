@@ -35,7 +35,7 @@ class Pipeline(unittest.TestCase):
     def pack(self, src, hook=lambda _: None):
         with contextlib.ExitStack() as stack:
             _, _, fds = ps.assemble(stack, src, self.bits, self.root, 1,
-                                    n=self.n, h=int(self.mask.sum()), expected=hashlib.sha256(self.raw).hexdigest(), fail=hook)
+                                    n=self.n, h=int(self.mask.sum()), cold_layout={"kind":"original"},expected=hashlib.sha256(self.raw).hexdigest(), fail=hook)
             return [hashlib.sha256(os.pread(fd, os.fstat(fd).st_size, 0)).digest()
                     for fd in (fds[0], fds[2], fds[3])]
 
@@ -124,7 +124,7 @@ class Pipeline(unittest.TestCase):
             h = int(self.mask.sum())
             sha = hashlib.sha256(self.raw).hexdigest()
             rec, env, fds = ps.assemble(stack, io.BytesIO(self.raw), self.bits, self.root, 7,
-                                        n=self.n, h=h, expected=sha)
+                                        n=self.n, h=h, cold_layout={"kind":"original"},expected=sha)
             self.assertEqual(json.loads((self.root/"gen-7/verified.json").read_text()),rec)
             self.assertEqual(rec["sha256"], sha)
             self.assertEqual(rec["source_bytes"], len(self.raw))

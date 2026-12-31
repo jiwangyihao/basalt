@@ -8,7 +8,54 @@
 using namespace basalt::ngram;
 using namespace basalt::models::deepseek41;
 static int segment(const void* b,size_t n){int f=memfd_create("fixture",MFD_CLOEXEC);assert(f>=0 && write(f,b,n)==(ssize_t)n);return f;}
+static void sparse_reads(){
+    constexpr uint64_t size=14951664ull*4096;
+    constexpr unsigned count=8192;
+    FILE* f=tmpfile(); assert(f);
+    const int fd=fileno(f); assert(!ftruncate(fd,size));
+    std::vector<uint8_t> expected(count*144);
+    Coalesced w; assert(w.acquire());
+    for(unsigned i=0;i<count;++i){
+        const uint32_t page=14951664-1-(count-1-i)*25;
+        const uint32_t row=i%28;
+        w.slots.push_back(page*28+row);
+        auto p=expected.data()+144*i;
+        for(unsigned j=0;j<144;++j)p[j]=uint8_t(i*37+j+i/256);
+        assert(pwrite(fd,p,144,off_t(page)*4096+row*144)==144);
+    }
+    assert(!fdatasync(fd));
+    const auto owner=std::this_thread::get_id();
+    const auto initial=basalt::core::progress().beats.load();
+    uint64_t observed=0;
+    assert(!w.fill(fd,size,0,1024,32,[&]{
+        assert(std::this_thread::get_id()==owner);
+        observed=basalt::core::progress().beats.load()-initial;
+        return observed>0;
+    }));
+    assert(w.cancelled && !w.valid && w.data.empty() && !w.lookup(w.slots.front()));
+    assert(w.reads>=observed && w.reads<count && w.bytes==4096*w.reads);
+    assert(basalt::core::progress().beats.load()-initial==w.reads);
+    printf("PASS cancelled after %llu reads; drained %llu total of %u\n",
+        (unsigned long long)observed,(unsigned long long)w.reads,count);
+    assert(w.fill(fd,size,0,1024,32));
+    assert(!w.cancelled && w.pages==count && w.reads==count && w.bytes==count*4096ull);
+    assert(w.data==expected);
+    assert(!w.fill(fd,size,0,1024,32,[]{return true;}) && w.cancelled && !w.bytes && !w.reads);
+    fclose(f);
+    puts("PASS 61242015744 B sparse file, 8192 pages, 33554432 B, 100 KiB spacing, exact rows");
+}
 int main(){
+    unsetenv("BASALT_PLE_COALESCE_WINDOW_TOKENS");
+    assert(Coalesced::window()==65536);
+    for (int n : {16384,65536,262144,524288}) {
+        setenv("BASALT_PLE_COALESCE_WINDOW_TOKENS",std::to_string(n).c_str(),1);
+        assert(Coalesced::window()==n);
+    }
+    setenv("BASALT_PLE_COALESCE_WINDOW_TOKENS","524289",1);
+    assert(Coalesced::window()==65536);
+    unsetenv("BASALT_PLE_COALESCE_WINDOW_TOKENS");
+    sparse_reads();
+    assert(!Coalesced::busy);
     constexpr int H=8192,N=65536,T=262144; std::mt19937 gen(11796);
     std::vector<uint32_t> dir(N); std::vector<uint8_t> hot(H*144), cold(((N-H+27)/28)*4096);
     for(int i=0;i<N;++i) dir[i]=i<H?(0x80000000u+i):i-H;

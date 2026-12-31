@@ -72,7 +72,7 @@ class Parallel(unittest.TestCase):
 
     def test_concurrency_budget(self):
         base = formal.POOLS["cpu"]+formal.HOT+(5<<30)
-        c = dict(workers=28,engram_workers=12,reserve_mib=8192)
+        c = dict(workers=28,engram_workers=12,cold_layout={"kind":"original"},reserve_mib=8192)
         r = dict(sm="12.0",gpu_free=96<<30,ram_available=base+formal.buffer_budget(c),disk_free=100<<30)
         formal.admit(c,r)
         formal.admit(c,dict(r,ram_available=186_500_000_000))

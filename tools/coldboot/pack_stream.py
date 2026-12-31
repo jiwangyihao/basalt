@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from split import N, H, SHA, MIB, check, up, admit, segment, residency
 from lease import hold
+import cold_layout as cl
 
 
 def syncdir(p):
@@ -21,7 +22,7 @@ def room(path,needed):
     fs=os.statvfs(path);check(fs.f_bavail*fs.f_frsize>=needed,"disk safety floor")
 
 
-def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=8192*MIB,
+def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA, reserve=8192*MIB,
              warm_floor=4096, fail=lambda _:None):
     start=time.monotonic()
     check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
@@ -31,12 +32,16 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
     check(sum(int(counts[mask[p:p+MIB]].sum()) for p in range(0,len(mask),MIB))==h,"mask population")
     ds,hs=up(n*4),up(h*144)
     size=((n-h+27)//28)*4096
-    before=admit(ds+hs,warm_floor)
+    cl.validate_config(cold_layout)
+    reorder = cold_layout["kind"] == "map50"
+    extra = cl.EXTRA if reorder else 0
+    budget = max(size, cl.disk_bytes(n-h)) if reorder else size
+    before=admit(ds+hs+extra,warm_floor)
     root.mkdir(exist_ok=True)
     lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY)
     stack.callback(os.close,lock)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    room(root,size+reserve+8192)
+    room(root,budget+reserve+8192)
     out=root/f"gen-{gen}"; cold=out/"cold.bin"; ok=out/"verified.json"
     out.mkdir()
     def discard_partial():
@@ -45,6 +50,7 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
             out.rmdir()
             syncdir(root)
     stack.callback(discard_partial)
+    buckets = cl.Buckets(stack, out, cold_layout, n, h) if reorder else None
     df,dm=segment(stack,"native-hot50",ds+hs)
     hf=os.dup(df);stack.callback(os.close,hf)
     pf,pm=segment(stack,"prefix",4096)
@@ -106,14 +112,17 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
             directory[hot_ids]=np.arange(i,i+x,dtype="<u4")|0x80000000
             if x:np.take(rows,hot_ids,axis=0,out=hot[i:i+x],mode="clip")
             plain=np.flatnonzero(flags==0)
-            y=len(plain);seq=np.arange(j,j+y,dtype="<u4")
-            directory[plain]=seq
-            emit(rows,plain)
+            y=len(plain)
+            if buckets:
+                buckets.stage(rows,plain,directory)
+            else:
+                directory[plain]=np.arange(j,j+y,dtype="<u4")
+                emit(rows,plain)
             i+=x;j+=y
             if r%(block*64)==0:
                 dst.flush()
-                admit(ds+hs-(e*4+i*144),warm_floor)
-                room(root,max(0,size-dst.tell())+reserve);fail(r)
+                admit(ds+hs+extra-(e*4+i*144),warm_floor)
+                room(root,max(0,budget-(buckets.written if buckets else dst.tell()))+reserve);fail(r)
 
         head=bytearray(320);take(head);check(head[:4]==b"GGUF","magic");pm[:320]=head
         # Only the producer touches src. A single ordered consumer owns the output
@@ -130,7 +139,10 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
         check(i==h and j==n-h and src.read(1)==b"","source length or row count")
         check(hash_bytes==320+n*144,"Engram content hash coverage")
         check(digest.hexdigest()==expected,"source SHA256 mismatch")
-        if tail:emit(np.zeros((28-tail,144),np.uint8))
+        if buckets:
+            admit(extra,warm_floor)
+            buckets.finish(dst,write,fail)
+        elif tail:emit(np.zeros((28-tail,144),np.uint8))
         check(dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
         C=os.dup(dst.fileno());stack.callback(os.close,C)
 
@@ -141,7 +153,8 @@ def assemble(stack, src, bits, root, gen, *, n=N, h=H, expected=SHA, reserve=819
     after=admit(0,warm_floor)
     dm.close();pm.close()
     record=dict(schema="native-hot50",gen=gen,n=n,h=h,mode=0,size=size,cold_bytes=size,
-                hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
+                cold_layout=cold_layout["kind"],layout_sha256=cold_layout.get("sha256"),
+                bucket_bytes=buckets.written if buckets else 0,hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
                 directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
                 hash_bytes_total=hash_bytes,payload_bytes_total=320+n*144,
                 available_before=before,available_after=after,source=digest.hexdigest(),
@@ -161,11 +174,12 @@ def main():
     parser.add_argument("--hold",type=Path,required=True)
     parser.add_argument("--reserve-mib",type=int,default=8192)
     parser.add_argument("--warm-floor-mib",type=int,default=4096)
+    parser.add_argument("--cold-layout",type=json.loads,required=True)
     args=parser.parse_args()
     check(not os.path.lexists(args.hold),"fresh socket required")
     with contextlib.ExitStack() as st:
         record,env,_=assemble(st,sys.stdin.buffer,args.mask.read_bytes(),args.root,args.gen,
-                              reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
+                              cold_layout=args.cold_layout,reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
         print(json.dumps(record),flush=True)
         os.environ.update(env)
         hold(args.hold)

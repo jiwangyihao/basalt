@@ -23,6 +23,7 @@ import direct
 import direct_stream as stream
 import lease
 import split
+import cold_layout as cl
 
 PROFILE = BASE / "heliostat/deepseek-v4.1-flash-1214.json"
 POOLS = dict(gpu=76716943872, cpu=120193402368, shared=19200646767)
@@ -41,11 +42,14 @@ def check(condition, reason):
 def config(path):
     c = json.loads(Path(path).read_text())
     allowed = {"trunk_url","engram_url","gen","workers","engram_workers","port","reserve_mib",
-               "table","root","expert_profile","proj_edit","mask"}
+               "table","root","expert_profile","proj_edit","mask","cold_layout"}
     check(isinstance(c,dict) and set(c)<=allowed, "unsupported launch option")
     for key in ("trunk_url", "engram_url"):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
+    cl.validate_config(c.get("cold_layout"))
+    if c["cold_layout"]["kind"] == "map50":
+        c["cold_layout"]["path"] = str((BASE / c["cold_layout"]["path"]).resolve())
     c.setdefault("gen", 1)
     c.setdefault("workers", 28)
     c.setdefault("engram_workers", 12)
@@ -74,7 +78,8 @@ def admit(c, r):
     check(r["sm"] == "12.0", "SM120 required")
     check(r["gpu_free"] >= POOLS["gpu"] + (12 << 30) + 1792*split.MIB, "GPU headroom")
     check(r["ram_available"] >= POOLS["cpu"] + HOT + (5 << 30) + buffer_budget(c), "RAM headroom")
-    check(r["disk_free"] >= POOLS["shared"] + COLD + c["reserve_mib"]*split.MIB + (128 << 20), "disk headroom")
+    cold = cl.disk_bytes(split.N-split.H) if c["cold_layout"]["kind"] == "map50" else COLD
+    check(r["disk_free"] >= POOLS["shared"] + cold + c["reserve_mib"]*split.MIB + (128 << 20), "disk headroom")
 
 
 def preflight(c):
@@ -83,6 +88,7 @@ def preflight(c):
     for name in ("expert_profile", "proj_edit", "mask", "table"):
         check(c[name].is_file() and c[name].stat().st_size, name)
     check(c["mask"].stat().st_size == (split.N+7)//8, "bitmap size")
+    cl.preflight(c["cold_layout"], c["mask"].read_bytes())
     check(hashlib.sha256(c["table"].read_bytes()).hexdigest() == direct.TABLE_PIN, "expert table")
     for sock in (c["root"]/"keeper/s", c["root"]/"hot.sock"):
         check(len(os.fsencode(sock)) < 108, "shorter state root required")
@@ -141,7 +147,7 @@ def buffer_budget(c):
     # Include HTTP scratch, Keeper receive buffers, metadata and packer work.
     direct = stream.direct_budget(c.get("workers",28))
     engram = c.get("engram_workers",12)*stream.MAX
-    return direct + engram + 4*stream.MAX + split.WORK
+    return direct + engram + 4*stream.MAX + split.WORK + (cl.EXTRA if c["cold_layout"]["kind"] == "map50" else 0)
 
 
 def receipt_progress(directory, start, done, finished=None):
@@ -156,6 +162,7 @@ def receipt_progress(directory, start, done, finished=None):
 def validate_hot(rec, gen):
     check(rec["gen"]==gen and rec["n"]==split.N and rec["h"]==split.H and rec["mode"]==0, "Hot50 geometry")
     check(rec["sha256"]==split.SHA and rec["source_bytes"]==SOURCE and rec["cold_bytes"]==COLD, "Engram content")
+    check(rec["mask_sha256"] == cl.MASK_PIN, "Hot50 mask changed")
     check(rec["hot_backing"]=="memfd" and rec["resident_bytes"]==rec["mapped_bytes"]==HOT, "Hot50 residency")
 
 
@@ -258,7 +265,7 @@ def run(c):
                              "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
             # Both children are live before the first Engram range is fetched.
             proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
-                       "--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
+                       "--cold-layout",json.dumps(c["cold_layout"]),"--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
                        env=env,stdin=subprocess.PIPE)
             def progress(done):
                 nonlocal hot_bytes
@@ -267,8 +274,9 @@ def run(c):
                 check(children["keeper"].poll() is None, "Keeper exited")
             pump(c["engram_url"], proc.stdin, workers=c["engram_workers"], progress=progress)
             hot_done = clock()
-            until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},180)
+            until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},1800 if c["cold_layout"]["kind"] == "map50" else 180)
             rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"])
+            check(rec["cold_layout"] == c["cold_layout"]["kind"] and rec["layout_sha256"] == c["cold_layout"].get("sha256"), "layout receipt")
             report["engram"]=rec
             report["seconds"]["engram"] = clock()-transfer_start
             save()

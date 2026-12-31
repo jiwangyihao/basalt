@@ -95,14 +95,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                             for(int j=0;j<np;++j){auto q=r.pos-np+j; if(q>=0 && q<(int64_t)hist_.size())prev[j]=hist_[q];}
                             bool valid=true;
                             for(size_t k=0;k<en.layers.size() && valid;++k){
+                                if (r.stop && r.stop()) { win.reset(); end_prompt(); return {}; }
                                 engram_hash(en.hash,(int)k,r.tokens,n,r.pos,r.pos?prev:nullptr,ids.data());
                                 valid=m_.engram_reader().gather(*p,ids.data(),ids.size());
                             }
-                            if(valid && m_.engram_reader().coalesce(*p)){ p->end=r.pos+n; win=p; break; }
+                            if(valid && m_.engram_reader().coalesce(*p,r.stop)){ p->end=r.pos+n; win=p; break; }
+                            if (p->cancelled) { win.reset(); end_prompt(); return {}; }
                             if(!valid || !p->halve) break;
                         }
                     } catch (const std::bad_alloc&) { win.reset(); }
                 }
+                if (r.stop && r.stop()) { win.reset(); end_prompt(); return {}; }
                 pf->sorted_window=win && win->valid ? win.get() : nullptr;
             }
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))

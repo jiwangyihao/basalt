@@ -9,9 +9,9 @@ from serve.server import build_parser, model_settings
 class Formal(unittest.TestCase):
     def test_admission(self):
         r=dict(sm="12.0",gpu_free=96<<30,ram_available=175<<30,disk_free=100<<30)
-        f.admit(dict(reserve_mib=8192),r)
+        f.admit(dict(cold_layout={"kind":"original"},reserve_mib=8192),r)
         for key in r:
-            with self.assertRaises(RuntimeError):f.admit(dict(reserve_mib=8192),dict(r,**{key:0}))
+            with self.assertRaises(RuntimeError):f.admit(dict(cold_layout={"kind":"original"},reserve_mib=8192),dict(r,**{key:0}))
 
     def test_pump(self):
         class Sink(io.BytesIO):

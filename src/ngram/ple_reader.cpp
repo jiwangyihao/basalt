@@ -687,19 +687,19 @@ bool PleReader::gather(Coalesced& win,const int32_t* ids,size_t n) const {
     return true;
 }
 
-bool PleReader::coalesce(Coalesced& win){
+bool PleReader::coalesce(Coalesced& win, const std::function<bool()>& stop){
     auto& m=*impl_;
     const int gap=ple_setting("BASALT_PLE_COALESCE_GAP_KIB",128,0,1024);
     const int maxkb=ple_setting("BASALT_PLE_COALESCE_MAX_KIB",1024,4,1024);
-    const int qd=ple_setting("BASALT_PLE_COALESCE_QD",4,1,16);
+    const int qd=ple_setting("BASALT_PLE_COALESCE_QD",4,1,32);
     const double start=now_us();
-    bool ok=win.fill(m.split.fd,m.split.cs,gap,maxkb,qd);
+    bool ok=win.fill(m.split.fd,m.split.cs,gap,maxkb,qd,stop);
     const double elapsed=now_us()-start;
     if(win.halve){std::fprintf(stderr,"PLE_HALF tokens=%d unique=%zu\n",win.tokens,win.slots.size());return false;}
     if(ok) win.record(m.split.N-m.split.H,m.split.cs/PAGE);
-    std::fprintf(stderr,"PLE_SORT ok=%d cold=%llu unique=%zu pages=%llu reads=%llu bytes=%llu payload=%zu gap_kib=%d max_kib=%d qd=%d plan_io_ms=%.3f tokens=%d\n",
+    std::fprintf(stderr,"PLE_SORT ok=%d cold=%llu unique=%zu pages=%llu reads=%llu bytes=%llu payload=%zu gap_kib=%d max_kib=%d qd=%d plan_io_ms=%.3f tokens=%d cancelled=%d\n",
         int(ok),(unsigned long long)win.access,win.slots.size(),(unsigned long long)win.pages,(unsigned long long)win.reads,
-        (unsigned long long)win.bytes,win.data.size(),gap,maxkb,qd,elapsed/1000,win.tokens);
+        (unsigned long long)win.bytes,win.data.size(),gap,maxkb,qd,elapsed/1000,win.tokens,int(win.cancelled));
     if(ok){std::lock_guard<std::mutex> lk(m.mu);m.stats.bytes+=win.bytes;m.stats.reads+=win.reads;m.stats.wait_us+=elapsed;}
     return ok;
 }

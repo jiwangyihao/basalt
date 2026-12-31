@@ -119,7 +119,7 @@ class SinglePass(unittest.TestCase):
                 meta=stream._load(workers,4,client,stream.Progress(root),route,jobs,sec,225,"base",
                     {275:"tier"},"1","s",root/"map",root/"view",root/"meta",time.monotonic())
                 rec,_,_=pack_stream.assemble(stack,io.BytesIO(raw),mask,root,1,n=n,h=h,
-                    expected=sha(raw).hexdigest(),reserve=0)
+                    cold_layout={"kind":"original"},expected=sha(raw).hexdigest(),reserve=0)
             self.assertEqual(fetched,["tier","base"])
             self.assertEqual(meta["coalesced_batches"],1)
             self.assertGreaterEqual(min(meta["experts_s"],meta["shared_s"]),0)
