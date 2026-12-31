@@ -51,7 +51,7 @@ def config(path):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
     cl.validate_config(c.get("cold_layout"))
-    if c["cold_layout"]["kind"] == "map50":
+    if c["cold_layout"]["kind"] == "reordered":
         c["cold_layout"]["path"] = str((BASE / c["cold_layout"]["path"]).resolve())
     c.setdefault("gen", 1)
     c.setdefault("workers", 28)
@@ -81,7 +81,7 @@ def admit(c, r):
     check(r["sm"] == "12.0", "SM120 required")
     check(r["gpu_free"] >= POOLS["gpu"] + (12 << 30) + 1792*split.MIB, "GPU headroom")
     check(r["ram_available"] >= POOLS["cpu"] + HOT + (5 << 30) + buffer_budget(c), "RAM headroom")
-    cold = cl.disk_bytes(split.N-split.H) if c["cold_layout"]["kind"] == "map50" else COLD
+    cold = cl.disk_bytes(split.N-split.H) if c["cold_layout"]["kind"] == "reordered" else COLD
     check(r["disk_free"] >= POOLS["shared"] + cold + c["reserve_mib"]*split.MIB + (128 << 20), "disk headroom")
 
 
@@ -149,7 +149,7 @@ def buffer_budget(c):
     # Include HTTP scratch, Keeper receive buffers, metadata and packer work.
     direct = stream.direct_budget(c.get("workers",28))
     engram = c.get("engram_workers",12)*stream.MAX
-    return direct + engram + 4*stream.MAX + split.WORK + (cl.EXTRA if c["cold_layout"]["kind"] == "map50" else 0)
+    return direct + engram + 4*stream.MAX + split.WORK + (cl.EXTRA if c["cold_layout"]["kind"] == "reordered" else 0)
 
 
 def receipt_progress(directory, start, done, finished=None):
@@ -271,7 +271,9 @@ def reuse_pools(c, cold_file):
                 check(stat.S_ISREG(info.st_mode) and info.st_size==COLD, "target cold geometry")
                 same=os.path.samestat(info,os.fstat(original))
                 # Older verified.json predates explicit layout and was always original.
-                check(same == (rec.get("cold_layout","original")==layout["kind"]), "cold arm inode mismatch")
+                source_pin = rec.get("layout_sha256")
+                check((rec.get("cold_layout","original") == "original") == (source_pin is None), "invalid source layout receipt")
+                check(same == (source_pin == layout.get("sha256")), "cold arm inode mismatch")
                 check_idle(c["port"])
                 reuse.quiescent(d,pids["hot"])
                 report.update(stage="directory",cold_inode=info.st_ino,cold_device=info.st_dev); save()
@@ -372,7 +374,7 @@ def run(c):
                 check(children["keeper"].poll() is None, "Keeper exited")
             pump(c["engram_url"], proc.stdin, workers=c["engram_workers"], progress=progress)
             hot_done = clock()
-            until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},1800 if c["cold_layout"]["kind"] == "map50" else 180)
+            until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},1800 if c["cold_layout"]["kind"] == "reordered" else 180)
             rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"])
             check(rec["cold_layout"] == c["cold_layout"]["kind"] and rec["layout_sha256"] == c["cold_layout"].get("sha256"), "layout receipt")
             report["engram"]=rec

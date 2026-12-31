@@ -1,6 +1,7 @@
 """Pinned logical-to-physical cold slots and bounded, page-aligned external scatter."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -9,7 +10,6 @@ from split import N, H, MIB, check
 
 HOT = 0xffffffff
 MASK_PIN = "079d80d0ed97be3d2fe91f510ff2631cafea8d22b3e48d36709a5eecbaef852a"
-MAP_PIN = "1ce1b4edc04323766d6a3b154f95ac0cc640b05f23f603e76bc47d74af79af7b"
 BUCKETS = 128
 EXTRA = 640 * MIB  # 457 MiB scatter, bounded input slabs, allocator and map scratch
 RECORD = np.dtype([("slot", "<u4"), ("row", "u1", (144,))])
@@ -19,8 +19,10 @@ def validate_config(layout):
     check(isinstance(layout, dict), "cold_layout required")
     if layout == {"kind": "original"}:
         return
-    check(set(layout) == {"kind", "path", "sha256"} and layout["kind"] == "map50" and
-          layout["sha256"] == MAP_PIN and isinstance(layout["path"], str) and layout["path"] and
+    check(set(layout) == {"kind", "path", "sha256"} and layout["kind"] == "reordered" and
+          isinstance(layout["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", layout["sha256"]) and
+          isinstance(layout["path"], str) and layout["path"].strip() and
+          layout["path"] not in (".", "/") and all(ord(c)>=32 for c in layout["path"]) and
           ".." not in Path(layout["path"]).parts, "invalid or unpinned cold_layout")
 
 

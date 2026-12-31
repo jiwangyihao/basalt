@@ -33,7 +33,7 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
     ds,hs=up(n*4),up(h*144)
     size=((n-h+27)//28)*4096
     cl.validate_config(cold_layout)
-    reorder = cold_layout["kind"] == "map50"
+    reorder = cold_layout["kind"] == "reordered"
     extra = cl.EXTRA if reorder else 0
     budget = max(size, cl.disk_bytes(n-h)) if reorder else size
     before=admit(ds+hs+extra,warm_floor)

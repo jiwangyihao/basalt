@@ -101,7 +101,7 @@ def walk(view, bits, n, h, layout, mode):
         cold += len(idx)
     check(hot == h, "hot cardinality")
     if mode == "verify": check(cold == n-h and seen.all(), "cold coverage")
-    if mode != "before" and layout["kind"] == "map50":
+    if mode != "before" and layout["kind"] == "reordered":
         check(digest.hexdigest() == layout["sha256"], "map digest changed")
 
 
@@ -115,7 +115,7 @@ def rewrite(d, hfd, bits, layout, n, h):
     check_resident(d,total)
     with mmap.mmap(d,directory,access=mmap.ACCESS_WRITE) as view:
         walk(view,bits,n,h,layout,"before")
-        if layout["kind"] == "map50":
+        if layout["kind"] == "reordered":
             with open(layout["path"],"rb") as f:
                 walk(view,bits,n,h,dict(layout,stream=f),"write")
                 check(not f.read(1), "extra map bytes")

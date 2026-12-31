@@ -28,8 +28,8 @@ class Reorder(unittest.TestCase):
         self.slots[~self.mask] = rng.permutation(self.n-self.h)
         self.slots.tofile(self.path)
         self.pin = hashlib.sha256(self.slots).hexdigest()
-        self.layout = dict(kind="map50", path=str(self.path), sha256=self.pin)
-        pins = patch.multiple(cl, MAP_PIN=self.pin, MASK_PIN=hashlib.sha256(self.bits).hexdigest())
+        self.layout = dict(kind="reordered", path=str(self.path), sha256=self.pin)
+        pins = patch.multiple(cl, MASK_PIN=hashlib.sha256(self.bits).hexdigest())
         pins.start(); self.addCleanup(pins.stop)
 
     def check_map(self):
@@ -37,7 +37,9 @@ class Reorder(unittest.TestCase):
 
     def test_invalid(self):
         self.check_map()
-        for layout in (None, {}, {"kind":"original", "path":"x"}, dict(self.layout,sha256="0"*64)):
+        for layout in (None, {}, {"kind":"original", "path":"x"}, dict(self.layout,sha256="A"*64),
+                       dict(self.layout,sha256="1"*63), dict(self.layout,path="../bad"),
+                       {"kind":"reordered","path":"x"},dict(self.layout,sha256=None)):
             with self.assertRaises(ValueError): cl.validate_config(layout)
         a,b = np.flatnonzero(~self.mask)[:2]
         for code, value in [("bijective", self.slots[b]), ("out of range", self.n-self.h), ("hot set",cl.HOT)]:
@@ -45,6 +47,7 @@ class Reorder(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, code): self.check_map()
         slots = self.slots.copy(); slots[a],slots[b] = slots[b],slots[a]; slots.tofile(self.path)
         with self.assertRaisesRegex(ValueError,"digest"): self.check_map()
+        cl.preflight(dict(self.layout,sha256=hashlib.sha256(slots).hexdigest()),self.bits,self.n,self.h)
         self.path.write_bytes(b"x")
         with self.assertRaisesRegex(ValueError,"size"): self.check_map()
 
@@ -112,6 +115,12 @@ class Reorder(unittest.TestCase):
                 n=self.n,h=self.h,expected=sha,cold_layout=original,reserve=0)
             _,_,other = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"other",2,
                 n=self.n,h=self.h,expected=sha,cold_layout=self.layout,reserve=0)
+            alt = self.slots.copy()
+            alt[~self.mask] = alt[~self.mask][::-1]
+            alt.tofile(self.root/"alternate")
+            layout2 = dict(self.layout, path=str(self.root/"alternate"), sha256=hashlib.sha256(alt).hexdigest())
+            _,_,third = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"second",3,
+                n=self.n,h=self.h,expected=sha,cold_layout=layout2,reserve=0)
             d=fds[0]; inode=os.fstat(d).st_ino
             payload=os.pread(d,self.h*144,rec["directory_bytes"])
             initial=os.pread(d,rec["directory_bytes"],0)
@@ -126,7 +135,7 @@ class Reorder(unittest.TestCase):
             server=st.enter_context(socket.socket(socket.AF_UNIX))
             server.bind(str(keeper/"s")); server.listen(4); server.settimeout(10)
             def mounts():
-                for _ in range(3):
+                for _ in range(4):
                     with server.accept()[0] as conn:
                         line=conn.recv(512).strip()
                         socket.send_fds(conn,[b"OK "+line+b" memfd 4096 4096\n"],[fds[3]])
@@ -155,9 +164,9 @@ class Health(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b'{"loaded":true}')
 http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
 """
-            for layout,cold in ((original,fds[2]),(self.layout,other[2]),(original,fds[2])):
+            for layout,cold in ((original,fds[2]),(self.layout,other[2]),(layout2,third[2]),(original,fds[2])):
                 cfg=dict(root=self.root,port=number,gen=1,mask=mask,cold_layout=layout)
-                path=self.root/("store/gen-1/cold.bin" if cold==fds[2] else "other/gen-2/cold.bin")
+                path=self.root/{fds[2]:"store/gen-1/cold.bin",other[2]:"other/gen-2/cold.bin",third[2]:"second/gen-3/cold.bin"}[cold]
                 def command(c,m,target,env):
                     return [sys.executable,"-B","-c",stub,str(number),str(os.fstat(cold).st_ino),target]
                 alive=formal.ensure_alive
