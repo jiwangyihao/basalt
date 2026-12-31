@@ -82,10 +82,10 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
     pages=np.zeros(((min(n,block)+27)//28,4096),np.uint8)
     staging=np.empty((min(n,block)+28,144),np.uint8)
     i=j=tail=0
-    with cold.open("x+b") as dst:
+    output_sha = None
+    with cl.atomic_output(cold, size, reordered=reorder) as dst:
         def write(data):
-            view=memoryview(data).cast("B")
-            check(dst.write(view)==len(view),"short write")
+            cl.write_all(dst, data)
 
         def emit(rows, indices=None):
             nonlocal tail
@@ -141,9 +141,8 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
         check(digest.hexdigest()==expected,"source SHA256 mismatch")
         if buckets:
             admit(extra,warm_floor)
-            buckets.finish(dst,write,fail)
+            output_sha = buckets.finish(dst,fail)
         elif tail:emit(np.zeros((28-tail,144),np.uint8))
-        check(dst.tell()==size,"length");dst.flush();os.fsync(dst.fileno())
         C=os.dup(dst.fileno());stack.callback(os.close,C)
 
     del d,hot
@@ -153,7 +152,7 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, n=N, h=H, expected=SHA
     after=admit(0,warm_floor)
     dm.close();pm.close()
     record=dict(schema="native-hot50",gen=gen,n=n,h=h,mode=0,size=size,cold_bytes=size,
-                cold_layout=cold_layout["kind"],layout_sha256=cold_layout.get("sha256"),
+                cold_sha256=output_sha,cold_layout=cold_layout["kind"],layout_sha256=cold_layout.get("sha256"),
                 bucket_bytes=buckets.written if buckets else 0,hot_backing="memfd",mapped_bytes=ds+hs,resident_bytes=resident,
                 directory_bytes=ds,hot_bytes=hs,source_bytes=320+n*144,
                 hash_bytes_total=hash_bytes,payload_bytes_total=320+n*144,

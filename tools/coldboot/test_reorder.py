@@ -69,7 +69,12 @@ class Reorder(unittest.TestCase):
                 with patch.object(hashlib,"sha256",trace):
                     rec,_,(d,h,c,_) = ps.assemble(stack,io.BytesIO(raw),self.bits,self.root,gen,n=self.n,h=self.h,
                                                    cold_layout=layout,expected=sha(raw).hexdigest(),reserve=0)
-                self.assertCountEqual([b"".join(x) for x in logs], [raw,self.bits]+([self.slots.tobytes()] if gen==2 else []))
+                expected_logs = [raw, self.bits]
+                if gen == 2:
+                    output = os.pread(c,rec["size"],0)
+                    expected_logs.extend([self.slots.tobytes(),output])
+                    self.assertEqual(sha(output).hexdigest(),rec["cold_sha256"])
+                self.assertCountEqual([b"".join(x) for x in logs], expected_logs)
                 self.assertEqual(rec["hash_bytes_total"],len(raw))
                 self.assertEqual(rec["mapped_bytes"],rec["resident_bytes"])
                 self.assertTrue(os.path.samestat(os.fstat(d),os.fstat(h)))
@@ -83,6 +88,55 @@ class Reorder(unittest.TestCase):
                 np.testing.assert_array_equal(hot,source[self.mask])
                 np.testing.assert_array_equal(cold[directory[~self.mask]],source[~self.mask])
                 self.assertEqual({f.name for f in (self.root/f"gen-{gen}").iterdir()}, {"verified.json","cold.bin"})
+
+    def test_shared_external_builder(self):
+        import build_reordered as builder
+        raw = b"GGUF" + np.random.default_rng(88).bytes(316+self.n*144)
+        bits = self.root/"bits"; bits.write_bytes(self.bits)
+        target = self.root/"target"
+        with contextlib.ExitStack() as stack:
+            for i, layout in enumerate(({"kind":"original"},self.layout),1):
+                ps.assemble(stack,io.BytesIO(raw),self.bits,self.root/str(i),i,n=self.n,h=self.h,
+                            cold_layout=layout,expected=hashlib.sha256(raw).hexdigest(),reserve=0)
+        source = self.root/"1/gen-1/cold.bin"
+        reference = (self.root/"2/gen-2/cold.bin").read_bytes()
+        before = set(self.root.iterdir())
+        def run():
+            with patch.multiple(cl,N=self.n,H=self.h):
+                return builder.build(cl,target,self.layout,bits,source,block=4096)
+        with patch.object(os,"fdatasync",side_effect=OSError("sync")):
+            with self.assertRaisesRegex(OSError,"sync"): run()
+        self.assertEqual(set(self.root.iterdir()),before)
+        with patch.object(os,"pread",side_effect=AssertionError("readback")), \
+             patch.object(os,"fdatasync",wraps=os.fdatasync) as sync:
+            self.assertEqual(run(),hashlib.sha256(reference).hexdigest())
+            sync.assert_called_once()
+        self.assertEqual(target.read_bytes(),reference)
+        with self.assertRaisesRegex(ValueError,"already exists"):run()
+        self.assertEqual(target.read_bytes(),reference)
+
+    def test_bucket_payload_corruption(self):
+        with contextlib.ExitStack() as stack:
+            buckets = cl.Buckets(stack,self.root,self.layout,self.n,self.h)
+            rows = np.zeros((self.n,144), np.uint8)
+            buckets.stage(rows,np.flatnonzero(~self.mask),None)
+            f = buckets.files[0]
+            f.flush()
+            # Change one payload byte, leaving every slot ID intact.
+            self.assertEqual(os.pwrite(f.fileno(),b"x",4),1)
+            with self.assertRaisesRegex(ValueError,"corrupt bucket"):
+                buckets.finish(io.BytesIO(),lambda _: None)
+
+    def test_crash_before_publish(self):
+        import subprocess, sys
+        target = self.root/"unpublished"
+        code = "\n".join(["import os,cold_layout as c,sys,tempfile", "from pathlib import Path",
+            "p=Path(sys.argv[1])", "with c.atomic_output(p,4096) as dst, tempfile.TemporaryFile(dir=p.parent) as bucket:",
+            "    dst.write(bytes(4096)); bucket.write(bytes(4096)); os._exit(77)"])
+        before=set(self.root.iterdir())
+        proc=subprocess.run([sys.executable,"-B","-c",code,str(target)],cwd=Path(cl.__file__).parent)
+        self.assertEqual(proc.returncode,77)
+        self.assertEqual(set(self.root.iterdir()),before)
 
     def test_scatter_abort(self):
         raw=b"GGUF"+bytes(316+self.n*144)

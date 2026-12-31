@@ -1,9 +1,12 @@
 """Pinned logical-to-physical cold slots and bounded, page-aligned external scatter."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import os
 import re
 from pathlib import Path
 import tempfile
+import zlib
 
 import numpy as np
 from split import N, H, MIB, check
@@ -11,7 +14,7 @@ from split import N, H, MIB, check
 HOT = 0xffffffff
 MASK_PIN = "079d80d0ed97be3d2fe91f510ff2631cafea8d22b3e48d36709a5eecbaef852a"
 BUCKETS = 128
-EXTRA = 640 * MIB  # 457 MiB scatter, bounded input slabs, allocator and map scratch
+EXTRA = 1280 * MIB  # two 457 MiB page buffers + 128 MiB staging + bounded scratch
 RECORD = np.dtype([("slot", "<u4"), ("row", "u1", (144,))])
 
 
@@ -57,12 +60,42 @@ def disk_bytes(cold_rows):
     return cold_rows * RECORD.itemsize + BUCKETS * 4096
 
 
+@contextmanager
+def atomic_output(target, size, *, reordered=True):
+    """Anonymous until durable. linkat never overwrites a concurrent publisher."""
+    directory = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        check(not os.path.lexists(target), "output already exists")
+        fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "w+b", buffering=0) as dst:
+            yield dst
+            check(dst.tell() == size, "cold output length")
+            if reordered:
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+            os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
+            os.link(f"/proc/self/fd/{fd}", target.name, dst_dir_fd=directory, follow_symlinks=True)
+            os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_all(dst, data):
+    view = memoryview(data).cast("B")
+    while view:
+        written = dst.write(view)
+        check(written and written > 0, "short cold write")
+        view = view[written:]
+
+
 class Buckets:
     def __init__(self, stack, root, layout, n, h):
         self.count = n-h
         self.width = ((self.count+28*BUCKETS-1)//(28*BUCKETS))*28
         self.files = [stack.enter_context(tempfile.TemporaryFile(dir=root, buffering=MIB))
                       for _ in range(0, self.count, self.width)]
+        self.crcs = [0] * len(self.files)
         self.source = stack.enter_context(open(layout["path"], "rb"))
         self.digest = hashlib.sha256()
         self.pin = layout["sha256"]
@@ -75,7 +108,8 @@ class Buckets:
         dest = slots[plain]
         check(np.count_nonzero(slots == HOT) == len(rows)-len(plain) and np.all(dest < self.count),
               "cold map changed")
-        directory[plain] = dest
+        if directory is not None:
+            directory[plain] = dest
         if not len(dest):
             return
         groups = dest // self.width
@@ -88,32 +122,59 @@ class Buckets:
             if size:
                 data = memoryview(slab[offset:offset+size]).cast("B")
                 check(self.files[bucket].write(data) == len(data), "short bucket write")
+                self.crcs[bucket] = zlib.crc32(data, self.crcs[bucket])
                 self.written += len(data)
                 offset += size
 
-    def finish(self, dst, write, fail):
+    def _scatter(self, index):
+        f = self.files[index]
+        count = min(self.width, self.count-index*self.width)
+        f.seek(0)
+        check(os.fstat(f.fileno()).st_size == count*RECORD.itemsize, "bucket length")
+        pages = np.zeros(((count+27)//28, 4096), np.uint8)
+        rows = pages[:, :4032].reshape(-1, 28, 144)
+        seen = np.zeros(count, np.bool_)
+        crc = 0
+        for start in range(0, count, 65536):
+            nr = min(count-start, 65536)
+            batch = np.fromfile(f, RECORD, nr)
+            check(len(batch) == nr, "truncated bucket")
+            crc = zlib.crc32(batch, crc)
+            ids = batch["slot"]
+            check(np.all(ids < count), "bucket slot")
+            seen[ids] = True
+            rows[ids//28, ids%28] = batch["row"]
+        check(seen.all(), "bucket duplicate")
+        check(crc == self.crcs[index], "corrupt bucket")
+        check(not pages[:, 4032:].any(), "page padding")
+        if count % 28:
+            check(not rows[-1, count%28:].any(), "last page padding")
+        f.close()
+        return pages
+
+    def finish(self, dst, fail):
         check(not self.source.read(1) and self.digest.hexdigest() == self.pin, "cold map changed after preflight")
         self.source.close()
         check(self.written == self.count * RECORD.itemsize, "bucket accounting")
-        for index, f in enumerate(self.files):
-            count = min(self.width, self.count-index*self.width)
-            f.seek(0)
-            check(os.fstat(f.fileno()).st_size == count*RECORD.itemsize, "bucket length")
-            pages = np.zeros(((count+27)//28, 4096), np.uint8)
-            seen = np.zeros(count, np.bool_)
-            for start in range(0, count, 65536):
-                nr = min(count-start, 65536)
-                batch = np.fromfile(f, RECORD, nr)
-                check(len(batch) == nr, "truncated bucket")
-                ids = batch["slot"]
-                check(np.all(ids < count), "bucket slot")
-                seen[ids] = True
-                pages[:, :4032].reshape(-1, 28, 144)[ids//28, ids%28] = batch["row"]
-            check(seen.all(), "bucket duplicate")
-            f.close()
-            fail(("scatter", index))
-            write(pages)
-            del pages
-            dst.flush()
-            os.fdatasync(dst.fileno())
-            os.posix_fadvise(dst.fileno(), 0, dst.tell(), os.POSIX_FADV_DONTNEED)
+        digest = hashlib.sha256()
+        # One pending scatter at most. Hash the same immutable buffer the writer
+        # is consuming; join before submitting the next ordered digest update.
+        dropped = 0
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = pool.submit(self._scatter, 0)
+            for index in range(len(self.files)):
+                pages = pending.result()
+                pending = None
+                fail(("scatter", index))
+                if index+1 < len(self.files):
+                    pending = pool.submit(self._scatter, index+1)
+                hashing = pool.submit(digest.update, pages)
+                write_all(dst, pages)
+                hashing.result()
+                del pages
+                # Advisory only: the kernel may retain dirty pages until writeback.
+                end = dst.tell() - 64*MIB
+                if end-dropped >= 64*MIB:
+                    os.posix_fadvise(dst.fileno(), dropped, end-dropped, os.POSIX_FADV_DONTNEED)
+                    dropped = end
+        return digest.hexdigest()
