@@ -1,11 +1,13 @@
 """Pinned logical-to-physical cold slots and bounded, page-aligned external scatter."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import hashlib
 import fcntl
 import struct
 import os
 import re
+import secrets
 from pathlib import Path
 import tempfile
 import zlib
@@ -106,11 +108,19 @@ def disk_bytes(cold_rows):
 
 @contextmanager
 def atomic_output(target, size, *, reordered=True):
-    """Anonymous until durable. linkat never overwrites a concurrent publisher."""
+    """Publish with no replacement, including on overlays without O_TMPFILE."""
     directory = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY)
+    tmp_name = None
     try:
         check(not os.path.lexists(target), "output already exists")
-        fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=directory)
+        try:
+            fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=directory)
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL, errno.ENOENT):
+                raise
+            name = ".cold-" + secrets.token_hex(16)
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            tmp_name = name  # Only unlink a name we successfully created.
         with os.fdopen(fd, "w+b", buffering=0) as dst:
             yield dst
             check(dst.tell() == size, "cold output length")
@@ -119,10 +129,20 @@ def atomic_output(target, size, *, reordered=True):
             else:
                 os.fsync(fd)
             os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
-            os.link(f"/proc/self/fd/{fd}", target.name, dst_dir_fd=directory, follow_symlinks=True)
-            os.fsync(directory)
+            if tmp_name is None:
+                os.link(f"/proc/self/fd/{fd}", target.name, dst_dir_fd=directory, follow_symlinks=True)
+                os.fsync(directory)
+            else:
+                os.link(tmp_name, target.name, src_dir_fd=directory, dst_dir_fd=directory)
     finally:
-        os.close(directory)
+        try:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=directory)
+                finally:
+                    os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def write_all(dst, data):
