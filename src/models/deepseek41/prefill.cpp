@@ -17,6 +17,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/ngram/cr11.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -482,7 +483,7 @@ public:
                 ~DrainOnFailure() { if (owner) owner->sync_streams(); }
             } drain{this};
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T, callbacks.live)) {
+                       off, hist, next_ptr, next_T, callbacks)) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
@@ -528,6 +529,10 @@ private:
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
             r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k), sorted_window);
+#ifdef __linux__
+            // A speculative read is not a sample. Move the existing buffer with its ticket.
+            if (en.layers.size() == 2 && n_cols == 24 && ngram::cr11::recorder()) r.logical[k] = std::move(rows);
+#endif
         }
     }
 
@@ -663,7 +668,8 @@ private:
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T, const std::function<void(int)>& live) {
+               const int32_t* next, int next_T, const model::PrefillCallbacks& callbacks) {
+        const auto& live = callbacks.live;
         const size_t n = (size_t) g_.n_embd;
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
@@ -925,6 +931,13 @@ private:
                          timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms, pass_ms);
         }
         rollback.commit = true;
+#ifdef __linux__
+        if (callbacks.sampled_until && !embd && staged.size() == 2 && staged[0] && staged[1] &&
+            cur.logical[0].size() == size_t(T)*24 && cur.logical[1].size() == size_t(T)*24) {
+            if (auto* sink = ngram::cr11::recorder())
+                ngram::cr11::committed(*sink, cur.logical[0].data(), cur.logical[1].data(), T, uint32_t(pos0), *callbacks.sampled_until);
+        }
+#endif
         return true;
     }
 

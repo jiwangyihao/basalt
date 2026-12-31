@@ -72,6 +72,9 @@ struct EngramReads {
     int set = -1;
     std::vector<ngram::PleReader::Ticket> tickets;
     std::vector<uint8_t> open;
+#ifdef __linux__
+    std::vector<uint32_t> logical[2];
+#endif
 };
 
 inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,

@@ -181,6 +181,41 @@ def service(c, meta, cold, env):
     return args
 
 
+@contextlib.contextmanager
+def telemetry_fds(c, env):
+    """Pass only a validated anonymous read pipe and a sealed, pinned Hot50 mask."""
+    mask = None
+    inherited = ()
+    try:
+        try:
+            origin = os.environ.get("BASALT_TELEMETRY_URL", "")
+            url = urlsplit(origin)
+            check(os.environ.get("BASALT_TELEMETRY_ON") == "1" and url.scheme == "https" and
+                  url.hostname and not url.username and not url.password and not url.query and
+                  not url.fragment and url.path in ("", "/") and url.port != 0, "invalid telemetry origin")
+            fd = int(os.environ["BASALT_TELEMETRY_TOKEN_FD"])
+            check(fd > 2 and stat.S_ISFIFO(os.fstat(fd).st_mode) and
+                  os.readlink(f"/proc/self/fd/{fd}").startswith("pipe:[") and
+                  (fcntl.fcntl(fd,fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY, "anonymous read pipe required")
+            check(c["mask"].stat().st_size == (split.N+7)//8, "telemetry mask size")
+            bits = c["mask"].read_bytes()
+            check(hashlib.sha256(bits).hexdigest() == cl.MASK_PIN, "telemetry mask pin")
+            mask = os.memfd_create("cr11-mask", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            with os.fdopen(mask,"wb",closefd=False) as stream:
+                cl.write_all(stream,bits)
+            del bits
+            fcntl.fcntl(mask,cl.ADD_SEALS,cl.SEALS)
+            os.lseek(mask,0,os.SEEK_SET)
+            env.update(BASALT_TELEMETRY_ON="1", BASALT_TELEMETRY_URL=origin,
+                       BASALT_TELEMETRY_TOKEN_FD=str(fd), BASALT_TELEMETRY_MASK_FD=str(mask))
+            inherited = (fd,mask)
+        except (KeyError, ValueError, RuntimeError, OverflowError, OSError, MemoryError):
+            pass  # optional telemetry never gates serving
+        yield inherited
+    finally:
+        if mask is not None: os.close(mask)
+
+
 def ensure_alive(children):
     for name, proc in children.items():
         check(proc.poll() is None, f"{name} exited: {proc.returncode}")
@@ -248,7 +283,7 @@ def reuse_pools(c, cold_file):
         check(rec == old["engram"] and meta == old["direct1"], "cold boot receipt mismatch")
         hash_budget(meta,rec)
         reuse.keeper(directory/"s",pids["keeper"],meta["abi"],meta["gen"],POOLS)
-        env = {k:v for k,v in os.environ.items() if not k.startswith("BASALT_") or k.startswith("BASALT_TELEMETRY_")}
+        env = {k:v for k,v in os.environ.items() if not k.startswith("BASALT_")}
         layout = c["cold_layout"]
         report = dict(loaded=False,generation=c["gen"],port=c["port"],cold_layout=layout["kind"],
                       layout_sha256=layout.get("sha256"),pids={k:pids[k] for k in ("keeper","hot")})
@@ -281,11 +316,10 @@ def reuse_pools(c, cold_file):
                 if snapshot is not None: snapshot.close()
                 env["BASALT_ENGRAM_SPLIT"]=f"{d}:{h}:{target}:{split.N}:{split.H}:{c['gen']}"
                 inherited=[d,h,target,prefix]
-                if env.get("BASALT_TELEMETRY_TOKEN_FD"): inherited.append(int(env["BASALT_TELEMETRY_TOKEN_FD"]))
                 check_idle(c["port"])
-                with (root/"serve.log").open("ab") as log:
+                with telemetry_fds(c,env) as extra, (root/"serve.log").open("ab") as log:
                     children["serve"]=subprocess.Popen(service(c,meta,f"/proc/self/fd/{target}",env),cwd=BASE,
-                        stdout=log,stderr=log,env=env,pass_fds=tuple(inherited))
+                        stdout=log,stderr=log,env=env,pass_fds=tuple(inherited)+extra)
             report["pids"]["serve"]=children["serve"].pid
             report["stage"]="serve"; save()
             until(lambda:healthy(c["port"]),children,300)
@@ -344,7 +378,7 @@ def run(c):
         report["stage"]=name;save();t=clock()
         try:yield
         finally:report["seconds"][name]=clock()-t
-    env={k:v for k,v in os.environ.items() if not k.startswith("BASALT_") or k.startswith("BASALT_TELEMETRY_")}
+    env={k:v for k,v in os.environ.items() if not k.startswith("BASALT_")}
     def spawn(name,args,**kwargs):
         with (root/(name+".log")).open("ab") as log:
             proc=subprocess.Popen(args,cwd=BASE,stdout=log,stderr=log,**kwargs)
@@ -398,8 +432,8 @@ def run(c):
             env.update({k:os.environ[k] for k in ("BASALT_ENGRAM_SPLIT","BASALT_ENGRAM_PREFIX")})
             fds=list(map(int,env["BASALT_ENGRAM_SPLIT"].split(":")[:3]))+[int(env["BASALT_ENGRAM_PREFIX"])]
             try:
-                inherited=fds+[int(env["BASALT_TELEMETRY_TOKEN_FD"])] if env.get("BASALT_TELEMETRY_TOKEN_FD") else fds
-                spawn("serve",service(c,meta,cold,env),env=env,pass_fds=tuple(inherited))
+                with telemetry_fds(c,env) as extra:
+                    spawn("serve",service(c,meta,cold,env),env=env,pass_fds=tuple(fds)+extra)
             finally:
                 for fd in fds:os.close(fd)
             until(lambda:healthy(c["port"]),children,300)

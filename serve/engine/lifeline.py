@@ -168,8 +168,6 @@ def engine_fds(env=None):
         return {}
     fds = [int(x) for x in runtime["BASALT_ENGRAM_SPLIT"].split(":")[:3]]
     fds.append(int(runtime["BASALT_ENGRAM_PREFIX"]))
-    if runtime.get("BASALT_TELEMETRY_TOKEN_FD"):
-        fds.append(int(runtime["BASALT_TELEMETRY_TOKEN_FD"]))
     return {"pass_fds": tuple(fds)}
 
 

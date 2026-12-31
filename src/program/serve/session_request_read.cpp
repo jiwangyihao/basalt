@@ -410,6 +410,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::Result r;
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
+        pr.sampled_until = &sampled_until_;
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);

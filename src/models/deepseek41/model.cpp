@@ -15,6 +15,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "basalt/ngram/cr11.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -190,6 +191,9 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
     if (pack_.engram.present) {
+#ifdef __linux__
+        (void)ngram::cr11::recorder();  // allocate and start the worker before first admission
+#endif
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes

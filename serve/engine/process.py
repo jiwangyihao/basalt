@@ -286,9 +286,26 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         stamped = log and self.log
         try:
             options = lifeline.engine_fds(env)
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, **options,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
-                                  text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+            runtime = os.environ if env is None else env
+            child_env = {k: v for k, v in runtime.items() if not k.startswith("BASALT_TELEMETRY_")
+                         and k not in ("BASALT_CR11_FD", "CR11_PANEL_TOKEN", "HELIOSTAT_CONTROL")}
+            endpoint = None
+            if runtime.get("BASALT_TELEMETRY_ON") == "1":
+                try:
+                    from tools.heldout.panel_capture import channel
+                    leases = options.get("pass_fds", ())
+                    endpoint, mask, self._ingest_pipe = channel(runtime, getattr(self, "_ingest_pipe", None), leases)
+                    options["pass_fds"] = (*leases, mask, endpoint.fileno())
+                    child_env.update(BASALT_CR11_FD=str(endpoint.fileno()), BASALT_TELEMETRY_MASK_FD=str(mask))
+                except Exception:
+                    pass  # A missing grant, invalid origin or unavailable channel never prevents inference.
+            try:
+                proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, **options,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
+                                      text=True, encoding="utf-8", errors="replace", bufsize=1, env=child_env)
+            finally:
+                if endpoint is not None:
+                    endpoint.close()
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error

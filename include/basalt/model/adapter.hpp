@@ -195,6 +195,7 @@ struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    uint64_t* sampled_until = nullptr;  ///< request-local high watermark of committed logical positions
 };
 
 struct PrefillRequest : PrefillCallbacks {

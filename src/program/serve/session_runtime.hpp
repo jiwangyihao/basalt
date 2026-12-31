@@ -224,6 +224,7 @@ public:
     ~SessionRequest() override;
     int cap_slot_ = -1;
     std::shared_ptr<basalt::ngram::Coalesced> sorted_window_;
+    uint64_t sampled_until_ = 0;
 
     static constexpr bool kSpeculates = true;
     /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows
