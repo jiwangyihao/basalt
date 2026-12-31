@@ -101,6 +101,92 @@ class Reorder(unittest.TestCase):
                         expected=hashlib.sha256(raw).hexdigest(),reserve=0)
         self.assertFalse((self.root/"gen-2").exists())
 
+    def test_reuse_roundtrip(self):
+        import lease, reuse, sys, subprocess, json
+        raw = b"GGUF" + np.random.default_rng(711).bytes(316+self.n*144)
+        sha = hashlib.sha256(raw).hexdigest()
+        source = np.frombuffer(raw,np.uint8,offset=320).reshape(-1,144)
+        original = {"kind":"original"}
+        with contextlib.ExitStack() as st:
+            rec, env, fds = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"store",1,
+                n=self.n,h=self.h,expected=sha,cold_layout=original,reserve=0)
+            _,_,other = ps.assemble(st,io.BytesIO(raw),self.bits,self.root/"other",2,
+                n=self.n,h=self.h,expected=sha,cold_layout=self.layout,reserve=0)
+            d=fds[0]; inode=os.fstat(d).st_ino
+            payload=os.pread(d,self.h*144,rec["directory_bytes"])
+            initial=os.pread(d,rec["directory_bytes"],0)
+            sock=self.root/"hot.sock"
+            worker=subprocess.Popen([sys.executable,"-B",lease.__file__,"hold",str(sock)],
+                pass_fds=fds,env=dict(os.environ,**env),stderr=subprocess.PIPE)
+            st.callback(worker.stderr.close);st.callback(worker.wait,5);st.callback(worker.terminate)
+            self.assertEqual(worker.stderr.readline().strip(),b"SPLIT_READY 1")
+            st.enter_context(patch.multiple(lease,N=self.n,H=self.h))
+            import socket, threading
+            keeper=self.root/"keeper"; keeper.mkdir()
+            server=st.enter_context(socket.socket(socket.AF_UNIX))
+            server.bind(str(keeper/"s")); server.listen(4); server.settimeout(10)
+            def mounts():
+                for _ in range(3):
+                    with server.accept()[0] as conn:
+                        line=conn.recv(512).strip()
+                        socket.send_fds(conn,[b"OK "+line+b" memfd 4096 4096\n"],[fds[3]])
+            thread=threading.Thread(target=mounts,daemon=True);thread.start()
+            mask=self.root/"bits";mask.write_bytes(self.bits)
+            with socket.socket() as port:
+                port.bind(("127.0.0.1",0)); number=port.getsockname()[1]
+            meta=dict(abi="fixture",gen="1",payload_bytes_total=1,hash_bytes_total=1)
+            (keeper/"stream_meta.json").write_text(json.dumps(meta))
+            old=json.dumps(dict(port=number,generation="1",direct1=meta,engram=rec,
+                pids=dict(keeper=os.getpid(),hot=worker.pid)))
+            (self.root/"receipt.json").write_text(old)
+            st.enter_context(patch.multiple(formal.split,N=self.n,H=self.h,SHA=sha))
+            st.enter_context(patch.multiple(formal,POOLS={"cpu":4096},COLD=rec["size"],HOT=rec["mapped_bytes"],SOURCE=len(raw)))
+            st.enter_context(patch.object(formal,"preflight",side_effect=lambda cfg: cl.preflight(cfg["cold_layout"],self.bits,self.n,self.h)))
+            st.enter_context(patch.object(formal,"validate_meta"))
+            class Done(Exception): pass
+            def stop_after_ready(_):
+                if json.loads((self.root/"reload_receipt.json").read_text())["loaded"]: raise Done
+            stub="""import os,sys,http.server
+d,h,c=map(int,os.environ["BASALT_ENGRAM_SPLIT"].split(":")[:3])
+assert os.fstat(c).st_ino==int(sys.argv[2]) and os.fstat(d).st_ino==os.fstat(h).st_ino
+assert sys.argv[3]==f"/proc/self/fd/{c}"
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"loaded":true}')
+http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
+"""
+            for layout,cold in ((original,fds[2]),(self.layout,other[2]),(original,fds[2])):
+                cfg=dict(root=self.root,port=number,gen=1,mask=mask,cold_layout=layout)
+                path=self.root/("store/gen-1/cold.bin" if cold==fds[2] else "other/gen-2/cold.bin")
+                def command(c,m,target,env):
+                    return [sys.executable,"-B","-c",stub,str(number),str(os.fstat(cold).st_ino),target]
+                alive=formal.ensure_alive
+                def watch(children):
+                    alive(children);stop_after_ready(children)
+                with patch.object(formal,"service",side_effect=command),patch.object(formal,"ensure_alive",side_effect=watch):
+                    with self.assertRaises(Done):formal.reuse_pools(cfg,path)
+                self.assertEqual((self.root/"receipt.json").read_text(),old)
+                record=json.loads((self.root/"reload_receipt.json").read_text())
+                self.assertFalse(record["loaded"])
+                self.assertEqual(record["cold_inode"],os.fstat(cold).st_ino)
+                with contextlib.ExitStack() as arm:
+                    e={};lease.receive(sock,1,owner=worker.pid,env=e)
+                    a,b,c=map(int,e["BASALT_ENGRAM_SPLIT"].split(":")[:3])
+                    for fd in (a,b,c,int(e["BASALT_ENGRAM_PREFIX"])):arm.callback(os.close,fd)
+                    cl.preflight(layout,self.bits,self.n,self.h)
+                    receipt=record
+                    self.assertEqual(receipt["hot_inode"],inode)
+                    self.assertEqual(os.pread(b,len(payload),rec["directory_bytes"]),payload)
+                    directory=np.frombuffer(os.pread(a,self.n*4,0),"<u4")
+                    np.testing.assert_array_equal(directory[self.mask],np.frombuffer(initial,"<u4",self.n)[self.mask])
+                    rows=np.frombuffer(os.pread(cold,rec["size"],0),np.uint8).reshape(-1,4096)[:,:4032].reshape(-1,144)
+                    np.testing.assert_array_equal(rows[directory[~self.mask]],source[~self.mask])
+                    self.assertIsNone(worker.poll())
+            self.assertEqual(os.pread(d,len(initial),0),initial)
+            os.pwrite(d,bytes(4),int(np.flatnonzero(self.mask)[0])*4)
+            with self.assertRaisesRegex(ValueError,"hot slot"):
+                reuse.rewrite(d,fds[1],self.bits,self.layout,self.n,self.h)
+
     def test_headroom(self):
         cfg=dict(cold_layout=self.layout,reserve_mib=8192)
         disk=formal.POOLS["shared"]+cl.disk_bytes(cl.N-cl.H)+(8192+128)*cl.MIB

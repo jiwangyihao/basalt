@@ -4,6 +4,9 @@ import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import fcntl
+import stat
+import reuse
 import json
 import os
 from pathlib import Path
@@ -92,8 +95,7 @@ def preflight(c):
     check(hashlib.sha256(c["table"].read_bytes()).hexdigest() == direct.TABLE_PIN, "expert table")
     for sock in (c["root"]/"keeper/s", c["root"]/"hot.sock"):
         check(len(os.fsencode(sock)) < 108, "shorter state root required")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", c["port"]))
+    check_idle(c["port"])
     plan = json.loads(subprocess.check_output(PY+[str(KEEP/"direct.py"), "--plan-only", "--table", str(c["table"])], cwd=BASE))
     check(plan["pools"] == POOLS and plan["abi"] == direct.ABI, "wrong direct plan")
     return plan
@@ -203,7 +205,103 @@ def healthy(port):
         return False
 
 
+def terminate_owned(children, detach=False):
+    for name, proc in reversed(list(children.items())):
+        if detach and name in ("keeper", "hot"):
+            continue
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=30 if name == "serve" else 4)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+
+
+def check_idle(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1",port))
+        s.listen(1)
+
+
+def reuse_pools(c, cold_file):
+    root = c["root"]
+    st = root.stat()
+    check(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "private runtime required")
+    directory = root/"keeper"
+    store = root/"store"/f"gen-{c['gen']}"
+    hot = root/"hot.sock"
+    start = clock()
+    children = {}
+    with contextlib.ExitStack() as stack:
+        lock = os.open(root,os.O_DIRECTORY | os.O_RDONLY)
+        stack.callback(os.close,lock)
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        old = json.loads((root/"receipt.json").read_text())
+        pids = old["pids"]
+        check(str(old["generation"]) == str(c["gen"]) and old["port"] == c["port"], "generation/port mismatch")
+        check(hot.is_socket() and (directory/"s").is_socket(), "missing pool sockets")
+        check_idle(c["port"])
+        plan = preflight(c)
+        meta = json.loads((directory/"stream_meta.json").read_text())
+        rec = json.loads((store/"verified.json").read_text())
+        validate_meta(meta,plan,directory,c["gen"])
+        validate_hot(rec,c["gen"])
+        check(rec == old["engram"] and meta == old["direct1"], "cold boot receipt mismatch")
+        hash_budget(meta,rec)
+        reuse.keeper(directory/"s",pids["keeper"],meta["abi"],meta["gen"],POOLS)
+        env = {k:v for k,v in os.environ.items() if not k.startswith("BASALT_") or k.startswith("BASALT_TELEMETRY_")}
+        layout = c["cold_layout"]
+        report = dict(loaded=False,generation=c["gen"],port=c["port"],cold_layout=layout["kind"],
+                      layout_sha256=layout.get("sha256"),pids={k:pids[k] for k in ("keeper","hot")})
+        def save():
+            tmp=root/"reload_receipt.tmp"
+            tmp.write_text(json.dumps(report,sort_keys=True))
+            tmp.replace(root/"reload_receipt.json")
+        try:
+            report["stage"]="validate"; save()
+            with contextlib.ExitStack() as leases:
+                lease.receive(hot,c["gen"],owner=pids["hot"],env=env)
+                d,h,original = map(int,env["BASALT_ENGRAM_SPLIT"].split(":")[:3])
+                prefix=int(env["BASALT_ENGRAM_PREFIX"])
+                for fd in (d,h,original,prefix): leases.callback(os.close,fd)
+                check(os.path.samestat(os.fstat(original),(store/"cold.bin").stat()), "leased cold inode")
+                check(os.pread(prefix,4,0)==b"GGUF", "prefix magic")
+                target=os.open(cold_file,os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+                leases.callback(os.close,target)
+                info=os.fstat(target)
+                check(stat.S_ISREG(info.st_mode) and info.st_size==COLD, "target cold geometry")
+                same=os.path.samestat(info,os.fstat(original))
+                # Older verified.json predates explicit layout and was always original.
+                check(same == (rec.get("cold_layout","original")==layout["kind"]), "cold arm inode mismatch")
+                check_idle(c["port"])
+                reuse.quiescent(d,pids["hot"])
+                report.update(stage="directory",cold_inode=info.st_ino,cold_device=info.st_dev); save()
+                report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H))
+                env["BASALT_ENGRAM_SPLIT"]=f"{d}:{h}:{target}:{split.N}:{split.H}:{c['gen']}"
+                inherited=[d,h,target,prefix]
+                if env.get("BASALT_TELEMETRY_TOKEN_FD"): inherited.append(int(env["BASALT_TELEMETRY_TOKEN_FD"]))
+                check_idle(c["port"])
+                with (root/"serve.log").open("ab") as log:
+                    children["serve"]=subprocess.Popen(service(c,meta,f"/proc/self/fd/{target}",env),cwd=BASE,
+                        stdout=log,stderr=log,env=env,pass_fds=tuple(inherited))
+            report["pids"]["serve"]=children["serve"].pid
+            report["stage"]="serve"; save()
+            until(lambda:healthy(c["port"]),children,300)
+            ensure_alive(children)
+            report.update(loaded=True,stage="ready",ready_s=clock()-start); save()
+            print(json.dumps(report),flush=True)
+            while True:
+                ensure_alive(children); time.sleep(1)
+        except Exception as exc:
+            report["failure"]=type(exc).__name__; raise
+        finally:
+            terminate_owned(children)
+            report.update(loaded=False,closed_s=clock()-start); save()
+
+
 def run(c):
+    detach=threading.Event()
+    keep=False
+    signal.signal(signal.SIGUSR1, lambda *_: detach.set())
     root=c["root"]
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     check(not any(root.iterdir()) and root.stat().st_uid==os.geteuid() and not root.stat().st_mode & 0o077,
@@ -300,28 +398,33 @@ def run(c):
         stop.set();monitor.join();samples.append(resources(root))
         report.update(loaded=True,stage="ready",ready_s=clock()-start,port=c["port"])
         save();print(json.dumps(dict(loaded=True,port=c["port"],receipt=str(root/"receipt.json"))),flush=True)
-        while True:
-            ensure_alive(children);time.sleep(1)
+        while not detach.wait(1):
+            ensure_alive(children)
+        ensure_alive(children)
+        keep=True
     except Exception as exc:
         report["failure"]=type(exc).__name__;raise
     finally:
         stop.set()
         if monitor.is_alive():monitor.join()
-        for proc in reversed(list(children.values())):
-            if proc.poll() is None:
-                proc.terminate()
-                try:proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        terminate_owned(children,keep)
+        report["detached"]=keep
         report["loaded"]=False;report["closed_s"]=clock()-start;save()
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",type=Path,required=True)
+    parser.add_argument("--reuse-pools",action="store_true")
+    parser.add_argument("--cold-file",type=Path)
     args=parser.parse_args();os.umask(0o077)
     def shutdown(*_):raise SystemExit(0)
     signal.signal(signal.SIGTERM,shutdown)
-    run(config(args.config))
+    if args.reuse_pools != (args.cold_file is not None):
+        parser.error("--reuse-pools and --cold-file must be supplied together")
+    c=config(args.config)
+    if args.reuse_pools: reuse_pools(c,args.cold_file)
+    else: run(c)
 
 
 if __name__=="__main__":

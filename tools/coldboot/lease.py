@@ -23,10 +23,13 @@ def hold(path):
                 continue
 
 
-def receive(path, gen):
+def receive(path, gen, *, owner=None, env=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
         sock.settimeout(5)
         sock.connect(os.fspath(path))
+        if owner is not None:
+            from reuse import peer
+            peer(sock, owner)
         msg, fds, flags, _ = socket.recv_fds(sock, 128, 4)
     try:
         check(len(fds)==4 and not flags & (socket.MSG_CTRUNC|socket.MSG_TRUNC), "lease descriptors")
@@ -37,7 +40,8 @@ def receive(path, gen):
         check(os.fstat(c).st_size==((N-H+27)//28)*4096 and os.fstat(p).st_size==4096, "cold size")
         for fd in fds:
             os.set_inheritable(fd, True)
-        os.environ.update(BASALT_ENGRAM_SPLIT=f"{d}:{h}:{c}:{N}:{H}:{gen}", BASALT_ENGRAM_PREFIX=str(p))
+        if env is None: env = os.environ
+        env.update(BASALT_ENGRAM_SPLIT=f"{d}:{h}:{c}:{N}:{H}:{gen}", BASALT_ENGRAM_PREFIX=str(p))
         return f"/proc/self/fd/{c}"
     except BaseException:
         for fd in fds:

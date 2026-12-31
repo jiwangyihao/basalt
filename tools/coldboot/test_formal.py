@@ -7,6 +7,27 @@ from serve.engine.modelfile import KeeperModel
 from serve.server import build_parser, model_settings
 
 class Formal(unittest.TestCase):
+    def test_cleanup_ownership(self):
+        from unittest.mock import Mock
+        for detach in (True, False):
+            children = {name: Mock() for name in ("keeper", "hot", "serve")}
+            for proc in children.values(): proc.poll.return_value = None
+            f.terminate_owned(children, detach)
+            for name, proc in children.items():
+                if detach and name != "serve":
+                    proc.terminate.assert_not_called()
+                    proc.wait.assert_not_called()
+                else:
+                    proc.terminate.assert_called_once_with()
+                    proc.wait.assert_called_once()
+                proc.kill.assert_not_called()
+
+    def test_active_port_refused(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0)); sock.listen()
+            with self.assertRaises(OSError): f.check_idle(sock.getsockname()[1])
+
     def test_admission(self):
         r=dict(sm="12.0",gpu_free=96<<30,ram_available=175<<30,disk_free=100<<30)
         f.admit(dict(cold_layout={"kind":"original"},reserve_mib=8192),r)
