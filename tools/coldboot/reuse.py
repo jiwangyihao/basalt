@@ -125,12 +125,12 @@ def verify_pair(root, rec, original, target, layout):
     return cold_proof.verify_content(target, st, body)
 
 
-def rewrite(d, hfd, bits, layout, n, h, snapshot=None):
+def rewrite(d, hfd, bits, layout, n, h, snapshot=None, *, mask_sha256=None):
     directory = up(n*4)
     total = directory + up(h*144)
     st = os.fstat(d)
     check(os.path.samestat(st,os.fstat(hfd)) and st.st_size == total, "Hot50 inode/size")
-    check(hashlib.sha256(bits).hexdigest() == cl.MASK_PIN, "Hot50 mask changed")
+    check(hashlib.sha256(bits).hexdigest() == (cl.MASK_PIN if mask_sha256 is None else mask_sha256), "Hot50 mask changed")
     cl.validate_config(layout)
     check_resident(d,total)
     with mmap.mmap(d,directory,access=mmap.ACCESS_WRITE) as view:

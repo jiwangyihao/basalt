@@ -66,9 +66,9 @@ def slots(snapshot, offset, count):
     return np.frombuffer(data, "<u4")
 
 
-def scan_map(layout, bits, n, h, emit, *, io=None):
+def scan_map(layout, bits, n, h, emit, *, io=None, mask_sha256=None):
     validate_config(layout)
-    check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == MASK_PIN, "Hot50 mask pin")
+    check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == (MASK_PIN if mask_sha256 is None else mask_sha256), "Hot50 mask pin")
     mask = np.frombuffer(bits, np.uint8)
     seen = np.zeros(n-h, np.bool_)
     digest = hashlib.sha256()
@@ -93,16 +93,16 @@ def scan_map(layout, bits, n, h, emit, *, io=None):
     check(identity(os.stat(layout["path"])) == source, "cold map changed after preflight")
     return source
 
-def preflight(layout, bits, n=N, h=H):
+def preflight(layout, bits, n=N, h=H, *, mask_sha256=None):
     validate_config(layout)
     if layout["kind"] == "original":
-        check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == MASK_PIN, "Hot50 mask pin")
+        check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == (MASK_PIN if mask_sha256 is None else mask_sha256), "Hot50 mask pin")
         return None
     admit(snapshot_bytes(n,h) + n-h, 4096)
     snapshot = os.fdopen(os.memfd_create("verified-cold-slots", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), "w+b", buffering=0)
     try:
         write_all(snapshot, bytes(HEADER.size))
-        source = scan_map(layout, bits, n, h, lambda values: write_all(snapshot, values))
+        source = scan_map(layout, bits, n, h, lambda values: write_all(snapshot, values), mask_sha256=mask_sha256)
         snapshot.seek(0)
         write_all(snapshot, HEADER.pack(bytes.fromhex(layout["sha256"]), *source))
         fcntl.fcntl(snapshot.fileno(), ADD_SEALS, SEALS)

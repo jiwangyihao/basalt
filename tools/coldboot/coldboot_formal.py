@@ -6,6 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import fcntl
 import stat
+import select
+import struct
+import secrets
+import re
+import shutil
 import reuse
 import json
 import os
@@ -45,11 +50,13 @@ def check(condition, reason):
 def config(path):
     c = json.loads(Path(path).read_text())
     allowed = {"trunk_url","engram_url","gen","workers","engram_workers","port","reserve_mib",
-               "table","root","expert_profile","proj_edit","mask","cold_layout"}
+               "table","root","expert_profile","proj_edit","mask","mask_sha256","cold_layout"}
     check(isinstance(c,dict) and set(c)<=allowed, "unsupported launch option")
     for key in ("trunk_url", "engram_url"):
         u = urlsplit(c[key])
         check(u.scheme in ("http", "https") and u.hostname and not u.username and not u.password, key)
+    pin = c.setdefault("mask_sha256", cl.MASK_PIN)
+    check(isinstance(pin,str) and re.fullmatch("[0-9a-f]{64}", pin), "mask_sha256")
     cl.validate_config(c.get("cold_layout"))
     if c["cold_layout"]["kind"] == "reordered":
         c["cold_layout"]["path"] = str((BASE / c["cold_layout"]["path"]).resolve())
@@ -97,7 +104,9 @@ def preflight(c):
     check_idle(c["port"])
     plan = json.loads(subprocess.check_output(PY+[str(KEEP/"direct.py"), "--plan-only", "--table", str(c["table"])], cwd=BASE))
     check(plan["pools"] == POOLS and plan["abi"] == direct.ABI, "wrong direct plan")
-    return plan, cl.preflight(c["cold_layout"], c["mask"].read_bytes())
+    bits = c["mask"].read_bytes()
+    check(sum(map(int.bit_count, bits)) == split.H and (not split.N%8 or bits[-1] >> (split.N%8) == 0), "mask population")
+    return plan, cl.preflight(c["cold_layout"], bits, split.N, split.H, mask_sha256=c.get("mask_sha256", cl.MASK_PIN))
 
 
 def hash_budget(meta, rec):
@@ -160,10 +169,10 @@ def receipt_progress(directory, start, done, finished=None):
     return dict(direct1=direct_stats, engram=hot_stats)
 
 
-def validate_hot(rec, gen):
+def validate_hot(rec, gen, mask_sha256=None):
     check(rec["gen"]==gen and rec["n"]==split.N and rec["h"]==split.H and rec["mode"]==0, "Hot50 geometry")
     check(rec["sha256"]==split.SHA and rec["source_bytes"]==SOURCE and rec["cold_bytes"]==COLD, "Engram content")
-    check(rec["mask_sha256"] == cl.MASK_PIN, "Hot50 mask changed")
+    check(rec["mask_sha256"] == (mask_sha256 or cl.MASK_PIN), "Hot50 mask changed")
     check(rec["hot_backing"]=="memfd" and rec["resident_bytes"]==rec["mapped_bytes"]==HOT, "Hot50 residency")
 
 
@@ -200,7 +209,7 @@ def telemetry_fds(c, env):
                   (fcntl.fcntl(fd,fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY, "anonymous read pipe required")
             check(c["mask"].stat().st_size == (split.N+7)//8, "telemetry mask size")
             bits = c["mask"].read_bytes()
-            check(hashlib.sha256(bits).hexdigest() == cl.MASK_PIN, "telemetry mask pin")
+            check(hashlib.sha256(bits).hexdigest() == c.get("mask_sha256", cl.MASK_PIN), "telemetry mask pin")
             mask = os.memfd_create("cr11-mask", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
             with os.fdopen(mask,"wb",closefd=False) as stream:
                 cl.write_all(stream,bits)
@@ -257,12 +266,27 @@ def check_idle(port):
         s.listen(1)
 
 
+def pack_command(c, store, hot, snapshot):
+    args = PY + [str(BASE/"tools/coldboot/pack_stream.py"), "-", str(c["mask"]), str(store),
+                 "--mask-sha256", c.get("mask_sha256", cl.MASK_PIN),
+                 "--cold-layout", json.dumps(c["cold_layout"]), "--gen", str(c["gen"]),
+                 "--hold", str(hot), "--reserve-mib", str(c["reserve_mib"])]
+    if snapshot is not None:
+        args.extend(["--verified-slots-fd", str(snapshot.fileno())])
+    return args
+
+
+def active_store(root, receipt):
+    name = receipt.get("store", "store")
+    check(name == "store" or re.fullmatch(r"store-[0-9a-f]{16}", name), "invalid store")
+    check(not (root/name).is_symlink(), "store symlink")
+    return root/name
+
 def reuse_pools(c, cold_file):
     root = c["root"]
     st = root.stat()
     check(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "private runtime required")
     directory = root/"keeper"
-    store = root/"store"/f"gen-{c['gen']}"
     hot = root/"hot.sock"
     start = clock()
     children = {}
@@ -271,6 +295,7 @@ def reuse_pools(c, cold_file):
         stack.callback(os.close,lock)
         fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
         old = json.loads((root/"receipt.json").read_text())
+        store = active_store(root, old)/f"gen-{c['gen']}"
         pids = old["pids"]
         check(str(old["generation"]) == str(c["gen"]) and old["port"] == c["port"], "generation/port mismatch")
         check(hot.is_socket() and (directory/"s").is_socket(), "missing pool sockets")
@@ -280,7 +305,7 @@ def reuse_pools(c, cold_file):
         meta = json.loads((directory/"stream_meta.json").read_text())
         rec = json.loads((store/"verified.json").read_text())
         validate_meta(meta,plan,directory,c["gen"])
-        validate_hot(rec,c["gen"])
+        validate_hot(rec,c["gen"],c.get("mask_sha256"))
         check(rec == old["engram"] and meta == old["direct1"], "cold boot receipt mismatch")
         hash_budget(meta,rec)
         reuse.keeper(directory/"s",pids["keeper"],meta["abi"],meta["gen"],POOLS)
@@ -313,7 +338,7 @@ def reuse_pools(c, cold_file):
                 check_idle(c["port"])
                 reuse.quiescent(d,pids["hot"])
                 report.update(stage="directory",cold_inode=info.st_ino,cold_device=info.st_dev); save()
-                report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H,snapshot))
+                report.update(reuse.rewrite(d,h,c["mask"].read_bytes(),layout,split.N,split.H,snapshot,mask_sha256=c.get("mask_sha256")))
                 if snapshot is not None: snapshot.close()
                 env["BASALT_ENGRAM_SPLIT"]=f"{d}:{h}:{target}:{split.N}:{split.H}:{c['gen']}"
                 check(cl.identity(os.fstat(target))==cl.identity(info), "cold target changed")
@@ -336,6 +361,184 @@ def reuse_pools(c, cold_file):
             terminate_owned(children)
             report.update(loaded=False,closed_s=clock()-start); save()
 
+
+def kv_owner(root):
+    path = root / json.loads(PROFILE.read_text())["env"]["BASALT_KV_DIR"] / "lease.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+        sock.settimeout(2)
+        sock.connect(str(path))
+        pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        check(pid > 0 and uid == os.geteuid(), "KV owner mismatch")
+        return pid
+
+
+@contextlib.contextmanager
+def hot_lease(c, owner, env):
+    path = lease.receive(c["root"]/"hot.sock", c["gen"], owner=owner, env=env)
+    fds = tuple(map(int, env["BASALT_ENGRAM_SPLIT"].split(":")[:3])) + (int(env["BASALT_ENGRAM_PREFIX"]),)
+    try:
+        check(os.pread(fds[3], 4, 0) == b"GGUF", "prefix magic")
+        yield path, fds
+    finally:
+        for fd in fds: os.close(fd)
+
+
+def release_hot(c, old):
+    root = c["root"]
+    hot = root/"hot.sock"
+    check_idle(c["port"])
+    if not os.path.lexists(hot): return
+    info = hot.lstat()
+    check(stat.S_ISSOCK(info.st_mode), "invalid hot socket")
+    owner = old["pids"]["hot"]
+    check(owner > 1 and owner not in (os.getpid(), old["pids"]["keeper"]), "invalid hot owner")
+    try:
+        with hot_lease(c, owner, {}) as (_, fds):
+            cold = active_store(root, old)/f"gen-{c['gen']}"/"cold.bin"
+            check(os.path.samestat(os.fstat(fds[2]), cold.stat()), "leased cold inode")
+            # Pin the process, then authenticate the peer again before signalling.
+            with contextlib.ExitStack() as stack:
+                pidfd = os.pidfd_open(owner)
+                stack.callback(os.close, pidfd)
+                with hot_lease(c, owner, {}) as (_, again):
+                    check(os.path.samestat(os.fstat(fds[0]), os.fstat(again[0])), "hot owner changed")
+                reuse.quiescent(fds[0], owner)
+                check_idle(c["port"])
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                check(select.select([pidfd], [], [], 10)[0], "hot owner still running")
+    except ConnectionRefusedError:
+        pass  # interrupted after holder exit; never signal an unauthenticated PID
+    if os.path.lexists(hot):
+        check(os.path.samestat(info, hot.lstat()), "hot socket replaced")
+        hot.unlink()
+
+
+def stream_hot(c, store, hot, snapshot, children, env):
+    inherited = () if snapshot is None else (snapshot.fileno(),)
+    with (c["root"]/"hot.log").open("ab") as log:
+        proc = subprocess.Popen(pack_command(c, store, hot, snapshot), cwd=BASE, env=env,
+                                stdin=subprocess.PIPE, stdout=log, stderr=log, pass_fds=inherited)
+    children["hot"] = proc
+    if snapshot is not None: snapshot.close()
+    pump(c["engram_url"], proc.stdin, workers=c["engram_workers"])
+    until(hot.is_socket, children, 1800 if c["cold_layout"]["kind"] == "reordered" else 180)
+    rec = json.loads((store/f"gen-{c['gen']}"/"verified.json").read_text())
+    validate_hot(rec, c["gen"], c.get("mask_sha256"))
+    layout = c["cold_layout"]
+    check(rec["cold_layout"] == layout["kind"] and rec["layout_sha256"] == layout.get("sha256"), "layout receipt")
+    return rec
+
+
+def rebuild_engram(c):
+    """Run after the previous supervisor has detached. Only Engram and serve are owned here."""
+    root = c["root"]
+    st = root.stat()
+    check(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "private runtime required")
+    directory, hot = root/"keeper", root/"hot.sock"
+    receipt = root/"receipt.json"
+    start = clock()
+    detach = threading.Event()
+    children = {}
+    committed = False
+    env = {k:v for k,v in os.environ.items() if not k.startswith("BASALT_")}
+    with contextlib.ExitStack() as stack:
+        lock = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+        stack.callback(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        old = json.loads(receipt.read_text())
+        check(str(old["generation"]) == str(c["gen"]) and old["port"] == c["port"], "generation/port mismatch")
+        check(not old.get("loaded"), "detach previous supervisor first")
+        pids = {"keeper": old["pids"]["keeper"], "kv": kv_owner(root)}
+        check(old["pids"].get("kv", pids["kv"]) == pids["kv"], "KV owner changed")
+        store = root/("store-" + secrets.token_hex(8))
+        report = dict(generation=c["gen"], port=c["port"], pids=pids, loaded=False, store=store.name)
+        def publish(path, data):
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, sort_keys=True))
+            tmp.replace(path)
+        def stage(name):
+            report["stage"] = name
+            publish(root/"rebuild_receipt.json", report)
+        def retained():
+            reuse.keeper(directory/"s", pids["keeper"], meta["abi"], meta["gen"], POOLS)
+            check(kv_owner(root) == pids["kv"], "KV owner changed")
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGUSR1, lambda *_: detach.set())
+            stack.callback(signal.signal, signal.SIGUSR1, previous)
+        created = False
+        try:
+            stage("validate")
+            check_idle(c["port"])
+            plan, snapshot = preflight(c)
+            if snapshot is not None: stack.callback(snapshot.close)
+            meta = json.loads((directory/"stream_meta.json").read_text())
+            validate_meta(meta, plan, directory, c["gen"])
+            check(meta == old["direct1"], "Keeper receipt mismatch")
+            retained()
+            layout = c["cold_layout"]
+            rec = old["engram"]
+            matching = (rec["mask_sha256"] == c.get("mask_sha256", cl.MASK_PIN) and
+                        rec.get("layout_sha256") == layout.get("sha256") and hot.is_socket())
+            if matching:
+                try:
+                    with hot_lease(c, old["pids"]["hot"], {}):
+                        validate_hot(rec, c["gen"], c.get("mask_sha256"))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    matching = False
+            if matching:
+                store = active_store(root, old)
+                report["store"] = store.name
+                pids["hot"] = old["pids"]["hot"]
+                stage("reuse")
+            else:
+                budget = cl.disk_bytes(split.N-split.H) if c["cold_layout"]["kind"] == "reordered" else COLD
+                fs = os.statvfs(root)
+                check(fs.f_bavail * fs.f_frsize >= budget + c["reserve_mib"]*split.MIB + 8192, "disk headroom")
+                store.mkdir(mode=0o700)
+                created = True
+                stage("release")
+                release_hot(c, old)
+                stage("stream")
+                rec = stream_hot(c, store, hot, snapshot, children, env)
+                pids["hot"] = children["hot"].pid
+            report.update(hash_budget(meta, rec), engram=rec)
+            retained()
+            check_idle(c["port"])
+            stage("serve")
+            with hot_lease(c, pids["hot"], env) as (path, fds):
+                cold = store/f"gen-{c['gen']}"/"cold.bin"
+                info = os.fstat(fds[2])
+                check(os.path.samestat(info, cold.stat()) and list(cl.identity(info)) == rec["cold_identity"], "cold identity")
+                if matching:
+                    reuse.quiescent(fds[0], pids["hot"])
+                    reuse.rewrite(fds[0], fds[1], c["mask"].read_bytes(), layout, split.N, split.H, snapshot,
+                                  mask_sha256=c.get("mask_sha256"))
+                    if snapshot is not None: snapshot.close()
+                with telemetry_fds(c, env) as extra, (root/"serve.log").open("ab") as log:
+                    children["serve"] = subprocess.Popen(service(c, meta, path, env), cwd=BASE, env=env,
+                        stdout=log, stderr=log, pass_fds=fds+extra)
+            pids["serve"] = children["serve"].pid
+            until(lambda: healthy(c["port"]), children, 300)
+            retained()
+            ensure_alive(children)
+            report.update(loaded=True, stage="ready", ready_s=clock()-start, detached=False)
+            publish(receipt, dict(report, direct1=meta))
+            committed = True
+            stage("ready")
+            print(json.dumps(report), flush=True)
+            while not detach.wait(1): ensure_alive(children)
+            ensure_alive(children)
+        except BaseException as exc:
+            report["failure"] = type(exc).__name__
+            raise
+        finally:
+            terminate_owned(children, committed)
+            report.update(loaded=False, detached=committed, closed_s=clock()-start)
+            if committed:
+                publish(receipt, dict(report, direct1=meta))
+            elif created and store.parent == root and store.resolve() == store:
+                shutil.rmtree(store)
+            stage(report["stage"])
 
 def run(c):
     detach=threading.Event()
@@ -404,9 +607,7 @@ def run(c):
                              "--table",str(c["table"]),"--workers",str(c["workers"])],env=dl)
             # Both children are live before the first Engram range is fetched.
             inherited_map = () if snapshot is None else (snapshot.fileno(),)
-            map_args = [] if snapshot is None else ["--verified-slots-fd",str(snapshot.fileno())]
-            proc=spawn("hot",PY+[str(BASE/"tools/coldboot/pack_stream.py"),"-",str(c["mask"]),str(root/"store"),
-                       *map_args,"--cold-layout",json.dumps(c["cold_layout"]),"--gen",gen,"--hold",str(hot),"--reserve-mib",str(c["reserve_mib"])],
+            proc=spawn("hot", pack_command(c,root/"store",hot,snapshot),
                        env=env,stdin=subprocess.PIPE,pass_fds=inherited_map)
             if snapshot is not None: snapshot.close()
             def progress(done):
@@ -417,7 +618,7 @@ def run(c):
             pump(c["engram_url"], proc.stdin, workers=c["engram_workers"], progress=progress)
             hot_done = clock()
             until(hot.is_socket,{"hot":proc,"keeper":children["keeper"]},1800 if c["cold_layout"]["kind"] == "reordered" else 180)
-            rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"])
+            rec=json.loads((root/"store"/("gen-"+gen)/"verified.json").read_text());validate_hot(rec,c["gen"],c.get("mask_sha256"))
             check(rec["cold_layout"] == c["cold_layout"]["kind"] and rec["layout_sha256"] == c["cold_layout"].get("sha256"), "layout receipt")
             report["engram"]=rec
             report["seconds"]["engram"] = clock()-transfer_start
@@ -457,10 +658,18 @@ def run(c):
         report["loaded"]=False;report["closed_s"]=clock()-start;save()
 
 
+def launch(c):
+    if (c["root"] / "receipt.json").is_file():
+        return rebuild_engram(c)
+    return run(c)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",type=Path,required=True)
-    parser.add_argument("--reuse-pools",action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reuse-pools",action="store_true")
+    mode.add_argument("--rebuild-engram",action="store_true")
     parser.add_argument("--cold-file",type=Path)
     args=parser.parse_args();os.umask(0o077)
     def shutdown(*_):raise SystemExit(0)
@@ -468,8 +677,9 @@ def main():
     if args.reuse_pools != (args.cold_file is not None):
         parser.error("--reuse-pools and --cold-file must be supplied together")
     c=config(args.config)
-    if args.reuse_pools: reuse_pools(c,args.cold_file)
-    else: run(c)
+    if args.rebuild_engram: rebuild_engram(c)
+    elif args.reuse_pools: reuse_pools(c,args.cold_file)
+    else: launch(c)
 
 
 if __name__=="__main__":

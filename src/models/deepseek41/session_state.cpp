@@ -2,7 +2,6 @@
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/core/profile_learning.hpp"
 #include "basalt/platform/kv_lease.hpp"
-#include "basalt/platform/direct_layout.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -10,14 +9,13 @@ int64_t Session::keeper_prefix(const int32_t* ids, int64_t limit, bool publish) 
 #ifdef __linux__
     using namespace basalt::platform::keeper;
     const char* source = std::getenv("BASALT_KEEPER_SOURCE_SHA256");
-    // The verified map body is stable across generations; its first line is not.
-    const char* layout = direct_layout::map_body.data();
     if (!std::getenv("BASALT_KV_SOCKET") || !source || !ops_ || split_) return 0;
     if (publish && (limit != kv_valid_ || int64_t(hist_.size()) != limit ||
                     !prefillp::may_save(limit, whole_from_) || !std::equal(hist_.begin(), hist_.end(), ids))) return 0;
 
     std::ostringstream abi;
-    abi << "ds41-kv-v1:" << source << ":" << layout << ":" << m_.projection_digest << ":"
+    // Physical placement is not part of the saved numerical state.
+    abi << "ds41-kv-v2:" << source << ":" << m_.projection_digest << ":"
         << ctxp::cell_format(m_.cache_format()) << ":" << ctxp::latent_row_bytes(m_.cache_format()) << ":"
         << ctxp::index_row_bytes(m_.cache_format()) << ":" << kWindowSlots << ":" << kTopK << ":"
         << g_.n_head << ":" << g_.head_dim << ":" << g_.window << ":" << g_.idx_heads << ":"

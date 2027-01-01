@@ -23,7 +23,7 @@ def room(path,needed):
 
 
 def assemble(stack, src, bits, root, gen, *, cold_layout, snapshot=None, n=N, h=H, expected=SHA, reserve=8192*MIB,
-             warm_floor=4096, fail=lambda _:None):
+             warm_floor=4096, fail=lambda _:None, mask_sha256=None):
     start=time.monotonic()
     check(0<h<n<2**31 and 0<gen<2**63 and reserve>=0,"geometry")
     check(len(bits)==(n+7)//8 and (not n%8 or bits[-1]>>(n%8)==0),"mask")
@@ -37,13 +37,14 @@ def assemble(stack, src, bits, root, gen, *, cold_layout, snapshot=None, n=N, h=
     extra = cl.EXTRA if reorder else 0
     budget = max(size, cl.disk_bytes(n-h)) if reorder else size
     before=admit(ds+hs+extra,warm_floor)
+    pin = cl.MASK_PIN if mask_sha256 is None else mask_sha256
     if reorder and snapshot is None:
-        snapshot = stack.enter_context(cl.preflight(cold_layout,bits,n,h))
+        snapshot = stack.enter_context(cl.preflight(cold_layout,bits,n,h,mask_sha256=pin))
         admit(ds+hs+extra,warm_floor)
-        mask_pin = cl.MASK_PIN
+        mask_pin = pin
     else:
         mask_pin = hashlib.sha256(bits).hexdigest()
-        if reorder: check(mask_pin == cl.MASK_PIN, "Hot50 mask changed")
+        if reorder or mask_sha256 is not None: check(mask_pin == pin, "Hot50 mask changed")
     root.mkdir(exist_ok=True)
     lock=os.open(root,os.O_DIRECTORY|os.O_RDONLY)
     stack.callback(os.close,lock)
@@ -182,6 +183,7 @@ def main():
     parser.add_argument("--warm-floor-mib",type=int,default=4096)
     parser.add_argument("--cold-layout",type=json.loads,required=True)
     parser.add_argument("--verified-slots-fd",type=int)
+    parser.add_argument("--mask-sha256", default=cl.MASK_PIN)
     args=parser.parse_args()
     check(not os.path.lexists(args.hold),"fresh socket required")
     with contextlib.ExitStack() as st:
@@ -190,7 +192,7 @@ def main():
             check(args.cold_layout["kind"] == "reordered", "unexpected map fd")
             snapshot = st.enter_context(os.fdopen(args.verified_slots_fd,"rb",buffering=0))
         record,env,_=assemble(st,sys.stdin.buffer,args.mask.read_bytes(),args.root,args.gen,
-                              cold_layout=args.cold_layout,snapshot=snapshot,reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
+                              cold_layout=args.cold_layout,mask_sha256=args.mask_sha256,snapshot=snapshot,reserve=args.reserve_mib*MIB,warm_floor=args.warm_floor_mib)
         print(json.dumps(record),flush=True)
         os.environ.update(env)
         hold(args.hold)

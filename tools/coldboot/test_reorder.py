@@ -365,7 +365,7 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),Health).serve_forever()
                 with patch.object(formal,"service",side_effect=command),patch.object(formal,"ensure_alive",side_effect=watch):
                     if cold==third[2] and not interrupted:
                         interrupted=True
-                        def interrupt(fd,*args):
+                        def interrupt(fd,*args, **kwargs):
                             row=int(np.flatnonzero(~self.mask)[0])
                             os.pwrite(fd,bytes(4),4*row)
                             raise InterruptedError
