@@ -159,6 +159,7 @@ model::Result Session::prepare() {
     }
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
+    keeper_prefix(nullptr, 0, false);   // best-effort local hint, never wait for peer I/O
     return {};
 }
 

@@ -580,6 +580,8 @@ def configured_max_context(cli: list[str], file: list[str]) -> int:
 
 
 def main() -> int:
+    # Remove even the credential path before flag discovery spawns the engine.
+    kv_token_file = os.environ.pop("BASALT_KV_BEARER_TOKEN_FILE", None)
     _use_utf8_streams()
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
@@ -609,7 +611,7 @@ def main() -> int:
     try:
         check_start(settings)
         from serve import kv_keeper
-        kv_keeper.start()
+        kv_keeper.start(kv_token_file)
     except ValueError as e:
         fail(str(e))
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):

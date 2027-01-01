@@ -30,13 +30,13 @@ class Lease {
     void* data_ = MAP_FAILED;
     size_t bytes_ = 0;
 
-    bool request(const std::string& msg) {
+    bool request(const std::string& msg, int flags = 0) {
         const char* path = std::getenv("BASALT_KV_SOCKET");
         sockaddr_un addr{};
         if (!path || strlen(path) >= sizeof(addr.sun_path)) return false;
         addr.sun_family = AF_UNIX;
         strcpy(addr.sun_path, path);
-        sock_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        sock_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | flags, 0);
         timeval timeout{10, 0};
         if (sock_ < 0 || setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
             setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
@@ -46,6 +46,7 @@ class Lease {
 
 public:
     Lease() = default;
+    void warm(const std::string& identity) { request("warm " + identity, SOCK_NONBLOCK); }
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
     ~Lease() {

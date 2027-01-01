@@ -2,6 +2,7 @@
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/core/profile_learning.hpp"
 #include "basalt/platform/kv_lease.hpp"
+#include "basalt/platform/direct_layout.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -9,8 +10,9 @@ int64_t Session::keeper_prefix(const int32_t* ids, int64_t limit, bool publish) 
 #ifdef __linux__
     using namespace basalt::platform::keeper;
     const char* source = std::getenv("BASALT_KEEPER_SOURCE_SHA256");
-    const char* layout = std::getenv("BASALT_KEEPER_MAP_SHA256");
-    if (!std::getenv("BASALT_KV_SOCKET") || !source || !layout || !ops_ || split_ || limit <= 0) return 0;
+    // The verified map body is stable across generations; its first line is not.
+    const char* layout = direct_layout::map_body.data();
+    if (!std::getenv("BASALT_KV_SOCKET") || !source || !ops_ || split_) return 0;
     if (publish && (limit != kv_valid_ || int64_t(hist_.size()) != limit ||
                     !prefillp::may_save(limit, whole_from_) || !std::equal(hist_.begin(), hist_.end(), ids))) return 0;
 
@@ -27,6 +29,11 @@ int64_t Session::keeper_prefix(const int32_t* ids, int64_t limit, bool publish) 
     const auto spec = abi.str();
     const auto identity = digest(spec.data(), spec.size());
     if (identity.empty()) return 0;
+    if (!ids) {
+        Lease().warm(identity);
+        return 0;
+    }
+    if (limit <= 0) return 0;
     std::istringstream candidates(publish ? std::to_string(limit) : Lease().lengths(identity));
     core::OnDevice here(cs_[0].dev);
     int64_t pos;

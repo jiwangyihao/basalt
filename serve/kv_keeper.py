@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def memory_fs(root):
@@ -18,7 +19,7 @@ def memory_fs(root):
     return buf[0] & 0xffffffff in (0x01021994, 0x858458F6)  # tmpfs, ramfs
 
 
-def start():
+def start(token_file=None):
     weight = os.environ.get("BASALT_KEEPER_SOCKET")
     if not weight or not sys.platform.startswith("linux"):
         return
@@ -33,7 +34,10 @@ def start():
             probe.settimeout(0.1)
             if probe.connect_ex(path) == 0:
                 return
-        return subprocess.Popen([sys.executable, __file__, path, weight], start_new_session=True,
+        env = os.environ.copy()
+        if token_file:
+            env["BASALT_KV_BEARER_TOKEN_FILE"] = token_file
+        return subprocess.Popen([sys.executable, __file__, path, weight], env=env, start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         pass  # cache unavailable: the engine continues without it
@@ -41,22 +45,56 @@ def start():
 
 class Pool:
     def __init__(self, root, limit):
-        self.root = root
-        self.limit = limit
+        self.root, self.limit = root, limit
         self.used = 0
         self.items = collections.OrderedDict()
+        self.lock = threading.RLock()
+        self.sync = None
 
     def drop(self, key):
-        file, size, _ = self.items.pop(key)
-        self.used -= size
+        file, size, _, name = self.items.pop(key)
+        if name:
+            name.unlink(missing_ok=True)
         file.close()
+        self.used -= size
+
+    def reserve(self, size, remote=False):
+        with self.lock:
+            if not 0 < size <= self.limit:
+                return False
+            if remote and (self.used + size > self.limit or len(self.items) >= 512):
+                return False  # speculative downloads never displace local prefixes
+            while self.items and (self.used + size > self.limit or len(self.items) >= 512):
+                self.drop(next(iter(self.items)))
+            if self.used + size > self.limit:
+                return False
+            self.used += size
+            return True
+
+    def publish(self, key, file, size, digest, name=None):
+        with self.lock:
+            if key in self.items:
+                return False
+            self.items[key] = os.fdopen(os.dup(file.fileno()), "rb"), size, digest, name
+            return True
+
+    def snapshot(self, key):
+        with self.lock:
+            file, size, digest, name = self.items[key]
+            self.items.move_to_end(key)
+            if name:
+                os.utime(name, None)
+            return os.fdopen(os.dup(file.fileno()), "rb"), size, digest
 
     def serve(self, client):
-        # One connection owns the lease until ACK or EOF. Never evict in-use pages.
         op, identity, *args = client.recv(512).split()
-        if op == b"list":
-            lengths = {k[1] for k in self.items if k[0] == identity}
-            client.send(b" ".join(sorted(lengths, key=int, reverse=True)) or b"0")
+        if op in (b"warm", b"list"):
+            with self.lock:
+                lengths = {k[1] for k in self.items if k[0] == identity}
+            if self.sync:
+                lengths.update(self.sync.hint(identity))
+            if op == b"list":
+                client.send(b" ".join(sorted(lengths, key=int, reverse=True)[:512]) or b"0")
             return
         length, prefix, raw_size = args
         key = identity, length, prefix
@@ -64,34 +102,44 @@ class Pool:
         if not 0 < size <= self.limit or len(identity) != 64 or len(prefix) != 64:
             return
         if op == b"get":
-            file, actual, digest = self.items[key]
-            if actual != size or os.fstat(file.fileno()).st_size != size:
-                self.drop(key)
+            try:
+                file, actual, digest = self.snapshot(key)
+            except KeyError:
+                if self.sync:
+                    self.sync.enqueue("fetch", key)
                 return
-            client.sendmsg([digest], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [file.fileno()]))])
-            ack = client.recv(8)
-            if ack == b"ok":
-                self.items.move_to_end(key)
-            elif ack == b"bad":
-                self.drop(key)
+            with file:
+                if actual == size and os.fstat(file.fileno()).st_size == size:
+                    client.sendmsg([digest], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [file.fileno()]))])
+                    if client.recv(8) != b"bad":
+                        return
+                with self.lock:
+                    if key in self.items and os.path.sameopenfile(file.fileno(), self.items[key][0].fileno()):
+                        self.drop(key)
             return
-        if op != b"put" or key in self.items:
-            return
-        while self.used + size > self.limit or len(self.items) >= 512:
-            self.drop(next(iter(self.items)))
-        fd, name = tempfile.mkstemp(dir=self.root)
-        with os.fdopen(fd, "w+b") as file:
-            os.unlink(name)
-            os.posix_fallocate(fd, 0, size)
-            client.sendmsg([b"write"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
-            digest = client.recv(65)
-            if len(digest) == 64 and os.fstat(fd).st_size == size:
-                self.items[key] = os.fdopen(os.dup(fd), "rb"), size, digest
-                self.used += size
-                client.send(b"ok")
+        with self.lock:
+            if op != b"put" or key in self.items or not self.reserve(size):
+                return
+        committed = False
+        try:
+            fd, name = tempfile.mkstemp(dir=self.root)
+            with os.fdopen(fd, "w+b") as file:
+                os.unlink(name)
+                os.posix_fallocate(fd, 0, size)
+                client.sendmsg([b"write"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+                digest = client.recv(65)
+                if len(digest) == 64 and os.fstat(fd).st_size == size:
+                    committed = self.publish(key, file, size, digest)
+                    if committed and self.sync:
+                        self.sync.enqueue("mirror", key)
+                    client.send(b"ok")
+        finally:
+            if not committed:
+                with self.lock:
+                    self.used -= size
 
 
-def run(path, weight):
+def run(path, weight, configure=None):
     import fcntl
 
     os.umask(0o077)
@@ -101,6 +149,8 @@ def run(path, weight):
         Path(path).unlink(missing_ok=True)
         server.bind(path)
         server.listen(16)
+        if configure:
+            configure(pool)
         server.settimeout(30)
         while Path(weight).is_socket():
             try:
@@ -113,4 +163,6 @@ def run(path, weight):
 
 
 if __name__ == "__main__":
-    run(*sys.argv[1:])
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ext.keeper.kv_keeper import main
+    main()
