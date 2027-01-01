@@ -21,7 +21,7 @@ class Rollout(unittest.TestCase):
         self.old = dict(mask="mask",gen=7,cold_layout=dict(kind="reordered",path="old",sha256=f.cfg["previous_sha256"]))
         self.config.write_bytes(r.encode(self.old))
         self.pin = r.sha(self.config.read_bytes())
-        p=patch.multiple(r.cl,N=7,H=1); p.start(); self.addCleanup(p.stop)
+        p=patch.multiple(r.cl,N=len(f.old),H=1); p.start(); self.addCleanup(p.stop)
 
     def promote(self):
         return r.switch(self.config,self.root,self.pin,"v0",folder=self.folder,

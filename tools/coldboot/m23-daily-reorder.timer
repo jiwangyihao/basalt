@@ -1,0 +1,8 @@
+[Unit]
+Description=Build previous Beijing day cold layout
+[Timer]
+OnCalendar=*-*-* 03:30:00 Asia/Shanghai
+Persistent=true
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

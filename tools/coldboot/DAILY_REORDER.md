@@ -13,7 +13,15 @@ LEFT JOIN engram_cooccur_batches b USING(stream_id,batch_seq)
 WHERE t.identity_spec = $1::jsonb AND t.day_bjt < $2::date
 ORDER BY t.day_bjt,t.stream_id,t.batch_seq;
 ```
-The selected run_id supplies delta counts only. Duplicate keys, future days, zero delta or missing inputs abort. Each raw day is aged once. Row and edge totals normalize separately; absent online edges retain the public edge distribution. SQLite spills reductions to disk. Each placed row contributes its top K outward neighbors; ties use old slot then ID. Unscored rows preserve old relative order.
+Duplicate batch keys, future shards, empty deltas and invalid rows fail closed. Pack-2-1 uses integer row counts from the supplied increment. Supply only the intended interval. Legacy JSONL weights and edges are validated provenance inputs, not ranking controls.
 
 ## Promotion boundary
 `format-test` is NEVER eligible for deployment. Require `candidate`, independently authorized provenance and pins, successful frozen replay, domain gates, fresh blind validation, formal ABBA and operator approval. PR-4 must compare previous_version, bind the physical cold table and atomically switch configuration. Neither mode modifies an active release. Full map geometry tests with sparse fixtures do not establish full graph throughput, production benefit or corpus completeness.
+
+
+## Daily pack-2-1 host
+Each CR11 group contributes once per distinct cold row. Move full pages with at least one row occurring twice or more to the front; sort their qualifying rows by descending count then previous slot, then fill with the other selected rows in previous order. Unselected pages move intact. A partial final page stays fixed. There is no independent edge weight.
+
+Install the two user units and a private runtime containing daily_host.py, daily_reorder.py, split.py and cold_layout.py. In the user state directory m23-daily-reorder, set REORDER_ENTRY in host.env and DATABASE_URL in database.env (0600, read-only database role). config.json supplies root, initial_bjt, baseline, baseline_version, baseline_sha256, mask, identity_spec, evaluation, evaluation_sha256 and keep (default 7). Use a single verified model and mask per feed. The evaluation file contains four domains of four windows each, little-endian uint32 groups with 0xffffffff before each window.
+
+The timer runs at 03:30 Asia/Shanghai. The read-only snapshot starts at the last published cutoff and ends at local midnight. On rejection the old pointer stays intact. All 12 domain metrics must be within 2% of the pinned baseline. --trial uses a separate drill tree and can retain failed format-test artifacts for inspection only. `python3 daily_host.py CONFIG --resolve [VERSION]` returns a pinned cold_layout object for next-start or rolling consumers. Resolve once per build; never substitute a new map for an already packed physical table. Explicit version takes precedence over latest. Publication is local, not a live rollout.

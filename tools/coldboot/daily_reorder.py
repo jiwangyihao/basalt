@@ -2,7 +2,6 @@
 import argparse
 import ctypes
 import datetime as dt
-from decimal import Decimal, localcontext
 import hashlib
 import json
 import os
@@ -82,85 +81,94 @@ def load(db, root, cfg, old):
     return batches, frames
 
 
-def mix(db, old, weights):
-    alpha = Decimal(str(weights["alpha"]))
-    half = Decimal(str(weights["half_life_days"]))
-    k = weights["K"]
-    check(0 < alpha < 1 and half.is_finite() and half > 0 and type(k) is int and 1 <= k <= 128, "weights")
-    db.executescript("""CREATE TABLE seeds(id INTEGER PRIMARY KEY,score REAL,slot INTEGER);
-        CREATE TABLE edges(a INTEGER,b INTEGER,score REAL,slot INTEGER);""")
-    with localcontext() as ctx:
-        ctx.prec = 40
-        factors = {-1: Decimal(1)}
-        totals = {}
-        for day, edge, n in db.execute("SELECT day,b>=0,sum(n) FROM freq GROUP BY day,b>=0 ORDER BY day"):
-            if day > 0:
-                factors[day] = Decimal(2) ** (-Decimal(day)/half)
-            key = (day > 0, edge)
-            totals[key] = totals.get(key, Decimal(0)) + n*factors[day]
-        check(all(totals.get((False,e)) for e in (0,1)), "missing public statistics")
-        check(totals.get((True,0)), "empty online frequencies")
-        def flush(a,b,score):
-            if b < 0:
-                db.execute("INSERT INTO seeds VALUES(?,?,?)", (a,float(score),int(old[a])))
-            else:
-                db.executemany("INSERT INTO edges VALUES(?,?,?,?)",
-                               [(x,y,float(score),int(old[y])) for x,y in ((a,b),(b,a))])
-        last = None
-        for a,b,day,n in db.execute("SELECT a,b,day,n FROM freq ORDER BY a,b,day"):
-            if last != (a,b):
-                if last is not None: flush(*last, score)
-                last = (a,b)
-                score = Decimal(0)
-            online = day>0
-            edge = b>=0
-            fraction = alpha if online else 1-alpha if (True,edge) in totals else Decimal(1)
-            score += fraction*n*factors[day]/totals[online,edge]
-        if last is not None: flush(*last, score)
-    check(not db.execute("SELECT 1 FROM edges LEFT JOIN seeds ON a=id WHERE id IS NULL LIMIT 1").fetchone(), "edge without row")
-    db.executescript("""CREATE INDEX neighbors ON edges(a,score DESC,slot,b);
-        CREATE INDEX ranking ON seeds(score DESC,slot,id);""")
-    return k
+def ingest(path, cfg, old, freq):
+    """Read ordered, integer-only CR11 batches. Never materialize an edge graph."""
+    import struct
+    digest = hashlib.sha256()
+    batches = frames = 0
+    used = {}
+    with path.open("rb") as f:
+        while header := f.read(16):
+            check(len(header) == 16, "short batch")
+            stream, nf, positions, words = struct.unpack("<4I", header)
+            size = 28*nf + 4*words
+            check(0 < nf <= 1024 and size <= 1 << 20, "batch bounds")
+            data = f.read(size)
+            check(len(data) == size, "short payload")
+            digest.update(header)
+            digest.update(data)
+            at = total = 0
+            for _ in range(nf):
+                check(at+28 <= size, "short frame")
+                magic, session, _, domain, pos, n, w = struct.unpack_from("<7I", data, at)
+                at += 28
+                check(magic == 0x43523131 and domain <= 1 and 0 < n <= 256 and
+                      pos+n <= 1048576 and w <= n*48 and at+4*w <= size, "invalid CR11")
+                total += n
+                key = stream, session
+                before = used.get(key, 0)
+                used[key] = min(4096, before+n)
+                v = np.frombuffer(data, "<u4", w, at)
+                at += w*4
+                if not w:
+                    continue
+                starts = np.flatnonzero(v >> 31)
+                check(0 < len(starts) <= 6*n and starts[0] == 0 and
+                      np.diff(np.append(starts, w)).max() <= 8, "invalid group")
+                rows = v & 0x7fffffff
+                check(rows.max() < len(old), "row bounds")
+                slots = old[rows]
+                check(not np.any(slots == cl.HOT), "hot row")
+                if before+n <= 4096:
+                    # Pack group index above the slot to count each co-visit once.
+                    codes = (np.cumsum(v >> 31, dtype=np.uint64) << 32) | slots
+                    np.add.at(freq, np.unique(codes).astype(np.uint32), 1)
+            check(at == size and total == positions, "batch counts")
+            batches += 1
+            frames += nf
+    check(batches > 0, "zero increment")
+    check(digest.hexdigest() == cfg["daily_sha256"], "snapshot digest")
+    return batches, frames
 
 
-def order(db, old, k):
-    placed = np.zeros(len(old), np.bool_)
-    seeds = (x for x, in db.execute("SELECT id FROM seeds ORDER BY score DESC,slot,id") if not placed[x])
-    scores = {}
-    for slot in range(len(old)):
-        if slot % 28 == 0: scores.clear()
-        x = min(scores,key=lambda i:(-scores[i],int(old[i]),i)) if scores else next(seeds,None)
-        if x is None: return
-        placed[x] = True
-        yield x
-        scores.pop(x,None)
-        for y,v in db.execute("SELECT b,score FROM edges WHERE a=? ORDER BY score DESC,slot,b LIMIT ?", (x,k)):
-            if not placed[y]: scores[y] = scores.get(y,0.0)+v
+def permutation(freq):
+    """Map old cold slots to new slots. Only selected full pages may split."""
+    check(freq.ndim == 1 and freq.dtype.kind == "u", "invalid frequencies")
+    end = len(freq) // 28 * 28
+    chosen = (freq[:end].reshape(-1, 28).max(axis=1) >= 2)
+    result = np.arange(len(freq), dtype="<u4")
+    hot = np.flatnonzero(freq[:end] >= 2).astype(np.uint32)
+    check(len(hot) > 0, "no eligible rows")
+    # Stable descending counts; the input already has ascending previous slots.
+    hot = hot[np.argsort(~freq[hot], kind="stable")]
+    result[hot] = np.arange(len(hot), dtype=np.uint32)
+    fill = len(hot)
+    frozen = int(chosen.sum()) * 28
+    for first in range(0, len(chosen), 65536):
+        take = np.repeat(chosen[first:first+65536], 28)
+        start = first * 28
+        block = result[start:start+len(take)]
+        rest = take & (freq[start:start+len(take)] < 2)
+        count = int(rest.sum())
+        block[rest] = np.arange(fill, fill+count, dtype=np.uint32)
+        fill += count
+        count = len(take) - int(take.sum())
+        block[~take] = np.arange(frozen, frozen+count, dtype=np.uint32)
+        frozen += count
+    check(fill == int(chosen.sum())*28 and frozen == end, "slot accounting")
+    return result
 
 
-def generate(db, old, k, count, target):
-    # Unscored slots retain their relative order. Mark them in old-slot space.
-    used = np.zeros(count, np.bool_)
-    out = np.full(len(old),cl.HOT,dtype="<u4")
-    for i,x in enumerate(order(db,old,k)):
-        used[old[x]] = True
-        out[x] = i
-    rank = np.empty(count,dtype="<u4")
-    base = int(used.sum())
-    for i in range(0,count,1<<20):
-        keep = ~used[i:i+(1<<20)]
-        rank[i:i+len(keep)] = base + np.cumsum(keep,dtype=np.uint32) - 1
-        base += int(keep.sum())
-    check(base==count,"slot accounting")
+def generate(old, freq, target):
+    slots = permutation(freq)
     digest = hashlib.sha256()
     with target.open("xb") as f:
-        for i in range(0,len(old),1<<20):
-            src = old[i:i+(1<<20)]
-            block = out[i:i+len(src)]
-            fill = (src!=cl.HOT) & (block==cl.HOT)
-            block[fill] = rank[src[fill]]
-            digest.update(block)
-            cl.write_all(f,block)
+        for i in range(0, len(old), 1 << 20):
+            part = old[i:i+(1 << 20)].copy()
+            cold = part != cl.HOT
+            part[cold] = slots[part[cold]]
+            digest.update(part)
+            cl.write_all(f, part)
         f.flush()
         os.fsync(f.fileno())
     return digest.hexdigest()
@@ -198,18 +206,30 @@ def build(config, output, n=cl.N, h=cl.H):
                 part[hot==0] = cl.slots(snap,offset,nr)
                 offset += nr
             check(offset==n-h,"old layout length")
-        db = sqlite3.connect(work/"freq.sqlite")
-        try:
-            batches,frames = load(db,root,cfg,old)
-            k = mix(db,old,cfg["weights"])
-            target = stage/"map.bin"
-            pin = generate(db,old,k,n-h,target)
-        finally: db.close()
+        target = stage/"map.bin"
+        freq = np.zeros(n-h, dtype=np.uint64)
+        if "snapshot" in cfg:
+            batches, frames = ingest(root/cfg["snapshot"], cfg, old, freq)
+        else:
+            db = sqlite3.connect(work/"freq.sqlite")
+            try:
+                batches, frames = load(db, root, cfg, old)
+                check(db.execute("SELECT 1 FROM freq WHERE day=-1 LIMIT 1").fetchone(), "missing public statistics")
+                for row, count in db.execute("SELECT a,sum(n) FROM freq WHERE day>0 AND b=-1 GROUP BY a"):
+                    freq[old[row]] = count
+            finally:
+                db.close()
+        pin = generate(old, freq, target)
+        del freq
         del old
         with cl.preflight(dict(kind="reordered",path=str(target.resolve()),sha256=pin),bits,n,h): pass
-        manifest = {key:cfg[key] for key in ("data_cutoff_bjt","map_version","run_id","base_version","weights",
-            "previous_version","previous_sha256","identity_spec","public_sha256","daily_sha256","purpose")}
-        manifest.update(delta_batches=batches,delta_frames=frames,stream_schema="CR11",mask_sha256=cl.MASK_PIN,
+        manifest = {key:cfg[key] for key in ("data_cutoff_bjt","map_version","run_id","base_version",
+            "previous_version","previous_sha256","identity_spec","daily_sha256","purpose")}
+        if "snapshot" in cfg:
+            manifest.update(start_bjt=cfg["start_bjt"], min_row_freq=2, min_hot_per_page=1)
+        else:
+            manifest.update(weights=cfg["weights"], public_sha256=cfg["public_sha256"])
+        manifest.update(algorithm="pack-2-1", delta_batches=batches,delta_frames=frames,stream_schema="CR11",mask_sha256=cl.MASK_PIN,
                         code_sha=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),map_sha256=pin,
                         map_bytes=target.stat().st_size,n=n,hot=h,cold=n-h)
         with (stage/"manifest.json").open("x") as f:
