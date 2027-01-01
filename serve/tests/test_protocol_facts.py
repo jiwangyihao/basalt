@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -225,7 +226,7 @@ class RequestLines(unittest.TestCase):
 
         def send(cmd, **kw):
             sent.append(cmd)
-            if cmd == "GEN 10 #1":
+            if re.fullmatch(r"GEN 10 req_id=[0-9a-f]{16} queued_us=[0-9]+ #1", cmd):
                 e.lines.put("T 65")
             elif cmd == "STOP":
                 e.lines.put("DONE 1 10 10.0 5.0 cancel 0 0 0 0 0 0 0 0.0 10 0 1")

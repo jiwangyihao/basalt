@@ -10,6 +10,7 @@ import io
 import sys
 import tempfile
 import threading
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -78,6 +79,9 @@ class TextPrompt(unittest.TestCase):
             raw = seen.read_bytes()
         nbytes = len(text.encode())
         a = len("héllo ".encode())
+        trace = re.search(rb" req_id=[0-9a-f]{16} queued_us=[0-9]+ ", raw.partition(b"\n")[0])
+        self.assertIsNotNone(trace)
+        raw = raw[:trace.start()] + b" " + raw[trace.end():]
         self.assertEqual(raw, f"GENT 100 clip=1 {nbytes} plain={a}:{a + 7}\n".encode() + text.encode() + b"|")
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
@@ -109,6 +113,9 @@ class TextPrompt(unittest.TestCase):
             engine, seen = self.engine(d, text_prompt=False)
             list(engine.generate(prompt, 100000, {}, threading.Event()))
             raw = seen.read_bytes()
+        trace = re.search(rb" req_id=[0-9a-f]{16} queued_us=[0-9]+ ", raw.partition(b"\n")[0])
+        self.assertIsNotNone(trace)
+        raw = raw[:trace.start()] + b" " + raw[trace.end():]
         self.assertEqual(raw, b"GEN 4086 " + b"104,105\n|")
         self.assertEqual(prompt.n, 2)
 

@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import time
+import re
 import unittest
 import urllib.error
 import urllib.request
@@ -232,6 +233,7 @@ def _parse_stdin_frames(wire: str, expected_gent_bodies: set[str] | None = None)
         if nl == -1:
             raise AssertionError(f"truncated stdin frame without newline at offset {pos}: {raw[pos:]!r}")
         line = raw[pos:nl].decode("utf-8")
+        line = re.sub(r"^(GENT? [0-9]+) req_id=[0-9a-f]{16} queued_us=[0-9]+ ", lambda m: m[1] + " ", line)
         pos = nl + 1
         if line in ("TRACE", "STOP", "QUIT"):
             cmds.append(line)
