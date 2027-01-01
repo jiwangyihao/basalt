@@ -4,17 +4,36 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
-from unittest.mock import patch
-
-from serve import kv_keeper
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+
+from serve import kv_keeper
+
+
+def disk_tmp():
+    for root in (tempfile.gettempdir(), "/var/tmp", os.getcwd()):
+        if os.access(root, os.W_OK) and not kv_keeper.memory_fs(root):
+            return tempfile.TemporaryDirectory(dir=root)
+    raise unittest.SkipTest("disk-backed temporary directory required")
 
 
 class Restart(unittest.TestCase):
+    def test_ram_disk(self):
+        shm = Path("/dev/shm")
+        if not shm.is_dir() or not kv_keeper.memory_fs(shm):
+            self.skipTest("no shared memory filesystem")
+        with tempfile.TemporaryDirectory(dir=shm) as tmp, patch.dict(os.environ):
+            os.environ.pop("BASALT_KV_SOCKET", None)
+            os.environ.update(BASALT_KEEPER_SOCKET=tmp + "/weight", BASALT_KV_DIR=tmp)
+            self.assertIsNone(kv_keeper.start())
+            self.assertNotIn("BASALT_KV_SOCKET", os.environ)
+            self.assertFalse(list(Path(tmp).iterdir()))
+
     def test_start(self):
-        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as weight, patch.dict(os.environ):
+        with disk_tmp() as tmp, socket.socket(socket.AF_UNIX) as weight, patch.dict(os.environ):
             os.environ.pop("BASALT_KEEPER_SOCKET", None)
             self.assertIsNone(kv_keeper.start())
             weight.bind(tmp + "/weight")
@@ -33,14 +52,14 @@ class Restart(unittest.TestCase):
 
     def test_restart(self):
         root = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as weight:
+        with disk_tmp() as tmp, socket.socket(socket.AF_UNIX) as weight:
             probe = Path(tmp) / "probe"
             subprocess.run(["g++", "-std=c++17", "-O2", "-I", root / "include",
-                            Path(__file__).with_name("kv_probe.cpp"), "-ldl", "-o", probe], check=True)
+                            Path(__file__).with_name("kv_probe.cpp"), "-Wl,--wrap=connect", "-o", probe], check=True)
             path = str(Path(tmp) / "kv")
             weight.bind(path + ".weight")
             env = dict(os.environ, BASALT_KV_SOCKET=path, BASALT_KV_MIB="800")
-            server = subprocess.Popen([os.sys.executable, root / "serve/kv_keeper.py", path, path + ".weight"], env=env)
+            server = subprocess.Popen([sys.executable, root / "serve/kv_keeper.py", path, path + ".weight"], env=env)
             self.addCleanup(server.wait, 5)
             self.addCleanup(server.terminate)
             for _ in range(200):
@@ -82,6 +101,9 @@ class Restart(unittest.TestCase):
             os.truncate(next(iter(files().values())), 1024)
             run("get", 3, 1)
             self.assertFalse(files())
+            run("progress", 4)
+            run("resume", 4)
+            self.assertEqual(len(files()), 3)
             server.terminate()
             server.wait(5)
             run("get", 3, 1)

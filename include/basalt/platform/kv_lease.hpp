@@ -37,7 +37,7 @@ class Lease {
         addr.sun_family = AF_UNIX;
         strcpy(addr.sun_path, path);
         sock_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-        timeval timeout{0, 500000};
+        timeval timeout{10, 0};
         if (sock_ < 0 || setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
             setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
             connect(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr))) return false;

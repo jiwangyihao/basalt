@@ -50,7 +50,8 @@ class Formal(unittest.TestCase):
             meta=dict(abi="direct1",gen="1",socket="s",map_path="map",map_sha256="map",
                       meta_view_path=str(p),meta_view_sha256=hashlib.sha256(p.read_bytes()).hexdigest(),
                       source_sha256="plan",logical_model="logical.basalt")
-            env={};cmd=f.service(dict(port=18090,proj_edit="edit",expert_profile="profile"),meta,"cold",env)
+            env={};cmd=f.service(dict(root=Path(tmp),port=18090,proj_edit="edit",expert_profile="profile"),meta,"cold",env)
+            self.assertEqual(env["BASALT_KV_DIR"], str(Path(tmp)/"kv-cache"))
             with patch.dict(os.environ,env):
                 self.assertEqual(KeeperModel(meta["logical_model"]).read("meta"),payload)
                 p.write_bytes(b"bad")
@@ -93,7 +94,7 @@ class Formal(unittest.TestCase):
                 "assert sys.argv[1]=='--serve'",
                 "pathlib.Path(__file__).with_name('seen').write_text(json.dumps(sys.argv))"]))
             stub.chmod(0o700)
-            cfg=dict(port=number,proj_edit=root/"edit",expert_profile=root/"profile")
+            cfg=dict(root=root,port=number,proj_edit=root/"edit",expert_profile=root/"profile")
             for key in ("proj_edit","expert_profile"):cfg[key].touch()
             cmd=f.service(cfg,meta,f"/proc/self/fd/{fds[2]}",env);cmd[cmd.index("--engine-bin")+1]=str(stub)
             env["FLAGS"]=" ".join(x for x in cmd if x.startswith("--"))

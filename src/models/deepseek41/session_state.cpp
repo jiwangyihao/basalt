@@ -50,7 +50,7 @@ int64_t Session::keeper_prefix(const int32_t* ids, int64_t limit, bool publish) 
             if (result != cudaSuccess) return -1;
             host += r.bytes;
         }
-        lease.finish(publish);
+        if (!lease.finish(publish) && publish) return 0;
         if (!publish) {
             cells_restored(pos);
             set_history(ids, pos);

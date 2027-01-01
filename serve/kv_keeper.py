@@ -9,6 +9,15 @@ import sys
 import tempfile
 
 
+def memory_fs(root):
+    import ctypes
+    # Linux statfs begins with f_type. Reserve space for the entire native struct.
+    buf = (ctypes.c_long * 64)()
+    if ctypes.CDLL(None).statfs(os.fsencode(root), buf):
+        raise OSError("KV statfs")
+    return buf[0] & 0xffffffff in (0x01021994, 0x858458F6)  # tmpfs, ramfs
+
+
 def start():
     weight = os.environ.get("BASALT_KEEPER_SOCKET")
     if not weight or not sys.platform.startswith("linux"):
@@ -16,6 +25,8 @@ def start():
     try:
         root = Path(weight).resolve().parent / os.getenv("BASALT_KV_DIR", "kv-cache")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if memory_fs(root):
+            return
         path = str(root / "lease.sock")
         os.environ["BASALT_KV_SOCKET"] = path
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as probe:

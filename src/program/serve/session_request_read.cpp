@@ -413,6 +413,7 @@ Flow SessionRequest::read_to(int64_t to) {
         pr.sampled_until = &sampled_until_;
         const int64_t base = at;
         pr.progress = [this, base](int k) {
+            kv_progress.complete = base + k;   // chunk end, never the speculative live tick
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
             progress_line("PP", base + k);
             basalt::core::progress_beat();
@@ -530,6 +531,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 pr.sorted_window = &sorted_window_;
             }
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
+            if (keeper_enabled()) {
+                const int64_t cancel_at = kv_progress.last + kv_progress.cancel_step;
+                // A stride can coincide with a lease stop. Never skip rows needed for a cancelled prefix.
+                pr.rows_after = end > cancel_at ? -1 : std::min(pr.rows_after, cancel_at - end);
+            }
             std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' rows in [at, end)
             for (size_t i = next_block_; as_text && i < blocks_.size() && blocks_[i].at < end; ++i) {
                 const Block& b = blocks_[i];
@@ -588,6 +594,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
             }
             if (failed) return Flow::error;
+            if (beside && r.ok()) kv_progress.complete = end;   // worker joined; no stop callback
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "prefix_anchor.hpp"
+#include "basalt/core/kv_progress.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -84,6 +85,7 @@ protected:
     std::unique_ptr<basalt::program::PplGate::Session> ppl_own{};
     bool bad{};
     std::vector<int32_t> ids32{};
+    basalt::core::KvProgress kv_progress{};
     Clock::time_point r0{};
     uint64_t want_adapter{};
     int slot_b{};
@@ -269,6 +271,7 @@ protected:
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }
+    virtual bool keeper_enabled() const { return false; }
     virtual int64_t keeper_prefix(int64_t, bool) { return 0; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}

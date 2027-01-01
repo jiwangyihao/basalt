@@ -403,9 +403,12 @@ private:
     bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
+    bool keeper_enabled() const override {
+        return std::getenv("BASALT_KV_SOCKET") && blocks_.empty() && runtime_.req_imgs.empty() &&
+               !want_adapter && !req_decode_only && !ppl && req_score < 0 && runtime_.o.prompt_cache > 0;
+    }
     int64_t keeper_prefix(int64_t limit, bool publish) override {
-        if (!blocks_.empty() || !runtime_.req_imgs.empty() || want_adapter || req_decode_only ||
-            ppl || req_score >= 0 || runtime_.o.prompt_cache <= 0 || limit <= 0 || limit > int64_t(ids32.size())) return 0;
+        if (!keeper_enabled() || limit <= 0 || limit > int64_t(ids32.size())) return 0;
         return rt_.session().keeper_prefix(ids32.data(), limit, publish);
     }
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }

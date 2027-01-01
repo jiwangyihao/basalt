@@ -141,6 +141,12 @@ Flow Request::read_prompt() {
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    const bool leased = keeper_enabled();
+    kv_progress = {read_from, read_from};
+    // Finish the window at the cancellation threshold; preserve every subsequent chunk until publication.
+    if (leased)
+        for (int64_t cut = read_from + kv_progress.cancel_step; cut < n - 1; cut += kv_progress.cancel_step)
+            stops.push_back(cut);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
@@ -192,10 +198,14 @@ Flow Request::read_prompt() {
                 if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
                                            (long long) pads, (long long) (at - begin), ms);
             }
-            if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
-            if (flow != Flow::proceed) return flow;
-            if (!cancelled && at == n - 1 && at > read_from)
-                keeper_prefix(defer_read >= 0 ? defer_read : std::min(at, fold_p0), true);
+            if (flow != Flow::proceed && flow != Flow::quit) return flow;
+            if (leased) {
+                if (flow == Flow::proceed) kv_progress.complete = defer_read >= 0 ? defer_read : std::min(at, fold_p0);
+                const bool final = !cancelled && at == n - 1 && kv_progress.complete > kv_progress.last;
+                if ((final || kv_progress.due(cancelled)) && keeper_prefix(kv_progress.complete, true) > 0)
+                    kv_progress.last = kv_progress.complete;
+            }
+            if (flow == Flow::quit) break;
         }
         mark_first_phase(FirstTokenTiming::Other);
         if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;

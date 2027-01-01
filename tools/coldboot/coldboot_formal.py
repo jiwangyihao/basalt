@@ -170,6 +170,7 @@ def validate_hot(rec, gen):
 def service(c, meta, cold, env):
     profile = json.loads(PROFILE.read_text())
     env.update(profile["env"])
+    env["BASALT_KV_DIR"] = str(c["root"] / env["BASALT_KV_DIR"])
     for name in ("abi","gen","socket","map_path","map_sha256","meta_view_path","meta_view_sha256","source_sha256"):
         var = {"map_path":"MAP", "meta_view_path":"META_VIEW", "meta_view_sha256":"META_SHA256"}.get(name,name.upper())
         env["BASALT_KEEPER_"+var] = meta[name]
