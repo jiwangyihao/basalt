@@ -239,6 +239,7 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    virtual void prepare_sorted(const PrefillRequest&, const std::function<bool()>&) {}
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

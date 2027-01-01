@@ -263,6 +263,9 @@ Flow Request::complete() {
             sl.req_id = req_id;
             sl.engram_cost = engram_cost;
             sl.trace_start = trace_start;
+            sl.prefill_start = r0;
+            sl.prefill_end = prefill_end;
+            sl.decode_start = d0;
             sl.queue_ms = queue_ms;
             sl.admit_ms = admit_ms;
             sl.prompt_ms = prompt_ms;

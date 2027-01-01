@@ -169,6 +169,7 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    void prepare_sorted(const model::PrefillRequest& r, const std::function<bool()>& pump) override;
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
@@ -228,7 +229,7 @@ public:
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
-    int prefill_window_rows() const override { return prefillp::kGridChunk; }
+    int prefill_window_rows() const override { return 512; }   // bound synchronous work while decoding
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 

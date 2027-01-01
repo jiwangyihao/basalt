@@ -94,6 +94,7 @@ protected:
     basalt::core::KvProgress kv_progress{};
     int64_t partial_keeper_last = -1;
     Clock::time_point r0{};
+    Clock::time_point prefill_end{};
     uint64_t want_adapter{};
     int slot_b{};
     bool in_slot{};

@@ -629,6 +629,7 @@ public:
         basalt::model::EngramCost engram_cost{};
         double queue_ms = -1, admit_ms = -1, prompt_ms = 0;
         Clock::time_point trace_start{};
+        Clock::time_point prefill_start{}, prefill_end{}, decode_start{};
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, and the position of the turn checkpoint in that read (-1: none)

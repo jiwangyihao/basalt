@@ -231,6 +231,7 @@ Flow Request::read_prompt() {
         decode_adapter_on = true;
     }
     const auto t_end = Clock::now();
+    prefill_end = t_end;
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next

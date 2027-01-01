@@ -242,7 +242,7 @@ class ProgressPump:
     def _batch(self) -> float:
         return self.batch_progress() if callable(self.batch_progress) else float(self.batch_progress)
 
-    def next(self):
+    def next(self, cap=0.5):
         while True:
             now = self.clock.now()
             if self.expiring and not self.clock.expired(now, self._batch()):
@@ -256,7 +256,7 @@ class ProgressPump:
                 except queue.Empty:
                     raise DeadlinePassed from None
             try:
-                return self.lines.get(timeout=self.clock.wait(now, self._batch()))
+                return self.lines.get(timeout=self.clock.wait(now, self._batch(), cap))
             except queue.Empty:
                 if self.clock.expired(now, self._batch()):
                     self.expiring, self.drained = True, 0
@@ -541,7 +541,7 @@ class EngineControl:
     def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0, ple_gen=None):
         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
-        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
+        as well whenever the consumer comes back). `idle()` checks for shorter admissions every 50 ms: a prompt read
         beside the slots' windows sends no progress line."""
         stopped = False
         proc, lines = getattr(self, "proc", None), self.lines
@@ -560,7 +560,7 @@ class EngineControl:
                     self._send("STOP")
                     stopped = True
                 try:
-                    line = pump.next()
+                    line = pump.next(0.05 if idle is not None else 0.5)
                 except DeadlinePassed:
                     self._ctl_erred = True
                     clock.report_timeout(getattr(self, "batch_progress", 0.0))

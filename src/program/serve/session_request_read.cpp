@@ -548,7 +548,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
-            if (!geni && blocks_.empty() && !batch_running) {
+            if (!geni && blocks_.empty() && !gs.beside) {
                 pr.contiguous_text = pr.total_tokens;
                 pr.sorted_window = &sorted_window_;
                 if (!ple_progress.generation.empty()) {
@@ -584,6 +584,20 @@ Flow SessionRequest::read_to(int64_t to) {
                     return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
                 };
                 pr.yield = &give_way;
+            }
+            if (pr.sorted_window) {
+                // Before borrowing any GPU workspace, use disk wait time for active slots and LEFT.
+                bool pump_failed = false;
+                pr.stop = [&] { return pump_failed || read_stop(); };
+                rt_.session().prepare_sorted(pr, [&] {
+                    if (!rt_.read_window_ready()) return false;
+                    if (!rt_.next_batch_window()) pump_failed = true;
+                    return true;
+                });
+                if (pump_failed || !rt_.drain_split_pipeline()) return Flow::error;
+                if (read_stop()) { cancelled = true; return Flow::quit; }
+                if (pr.yield_pending && pr.yield_pending() && yield_admission()) return Flow::quit;
+                pr.stop = read_stop;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -644,7 +658,7 @@ Flow SessionRequest::read_to(int64_t to) {
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    if (!prompt_decode_windows(start, [&] { return !read_stop() && rt_.read_window_ready(); },
+                    if (!prompt_decode_windows(start, [&] { return !read_stop() && !(pr.yield_pending && pr.yield_pending()) && rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);
