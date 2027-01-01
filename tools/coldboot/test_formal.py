@@ -7,6 +7,23 @@ from serve.engine.modelfile import KeeperModel
 from serve.server import build_parser, model_settings
 
 class Formal(unittest.TestCase):
+    def test_legacy_cold_receipt_only_reuses_same_file_and_layout(self):
+        import reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec = {"cold_layout": "original", "layout_sha256": None}
+            original = {"kind": "original"}
+            reordered = {"kind": "reordered", "sha256": "new"}
+            with (root / "cold.bin").open("wb") as src, (root / "cold.bin").open("rb") as same, (root / "other").open("wb") as other:
+                fd = src.fileno()
+                self.assertIsNone(reuse.verify_pair(root, rec, fd, same.fileno(), original))
+                with self.assertRaisesRegex(ValueError, "leased layout mismatch"):
+                    reuse.verify_pair(root, rec, fd, same.fileno(), reordered)
+                with self.assertRaisesRegex(ValueError, "unverified leased cold identity"):
+                    reuse.verify_pair(root, rec, fd, other.fileno(), reordered)
+                with self.assertRaisesRegex(ValueError, "unverified leased cold identity"):
+                    reuse.verify_pair(root, dict(rec, cold_identity=None), fd, same.fileno(), original)
+
     def test_cleanup_ownership(self):
         from unittest.mock import Mock
         for detach in (True, False):

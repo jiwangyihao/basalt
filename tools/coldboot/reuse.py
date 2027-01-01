@@ -101,10 +101,12 @@ def walk(view, bits, n, h, layout, mode, snapshot):
 
 def verify_pair(root, rec, original, target, layout):
     source = os.fstat(original)
-    check(rec.get("cold_identity") == list(cl.identity(source)), "unverified leased cold identity")
+    if "cold_identity" in rec:
+        check(rec["cold_identity"] == list(cl.identity(source)), "unverified leased cold identity")
     if os.path.samestat(source,os.fstat(target)):
         check(rec.get("layout_sha256") == layout.get("sha256"), "leased layout mismatch")
         return None
+    check("cold_identity" in rec, "unverified leased cold identity")
     check(rec.get("cold_layout")=="original" and layout["kind"]=="reordered", "original source required")
     return cold_proof.verify(target,root,source,layout)
 
