@@ -121,6 +121,51 @@ class Reorder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"already exists"):run()
         self.assertEqual(target.read_bytes(),reference)
 
+    def test_reordered_source(self):
+        import build_reordered as builder
+        import json, reuse
+        bits = self.root/"bits"
+        bits.write_bytes(self.bits)
+        (self.root/"cold-proof.key").unlink()
+        raw = b"GGUF" + np.random.default_rng(14).bytes(316+self.n*144)
+        with contextlib.ExitStack() as stack:
+            ps.assemble(stack,io.BytesIO(raw),self.bits,self.root/"store",1,n=self.n,h=self.h,
+                        cold_layout={"kind":"original"},expected=hashlib.sha256(raw).hexdigest(),reserve=0)
+        original = self.root/"store/gen-1/cold.bin"
+        a, b = self.root/"a", self.root/"b"
+        new = self.slots.copy()
+        new[~self.mask] = new[~self.mask][::-1]
+        new.tofile(self.root/"new")
+        layout = dict(self.layout,path=str(self.root/"new"),sha256=hashlib.sha256(new).hexdigest())
+        with patch.multiple(cl,N=self.n,H=self.h):
+            first = builder.build(cl,a,self.layout,bits,original,runtime=self.root,block=4096)
+            def second(path, target=layout):
+                return builder.build(cl,b,target,bits,a,runtime=self.root,block=4096,source_map=path)
+            with self.assertRaises(ValueError): second(None)
+            with self.assertRaisesRegex(ValueError,"digest"): second(self.root/"new")
+            with self.assertRaisesRegex(ValueError,"digest"): second(self.path,dict(layout,sha256="0"*64))
+            digest = second(self.path)
+            (self.root/"a.receipt.json").unlink()
+            rec = dict(cold_layout="reordered",layout_sha256=self.pin,mask_sha256=cl.MASK_PIN,cold_sha256=first)
+            (self.root/"verified.json").write_text(json.dumps(rec))
+            self.assertEqual(builder.build(cl,self.root/"legacy",layout,bits,a,runtime=self.root,source_map=self.path),digest)
+            with self.assertRaisesRegex(ValueError,"source cold digest"):
+                (self.root/"verified.json").write_text(json.dumps(dict(rec,cold_sha256="0"*64)))
+                builder.build(cl,self.root/"bad",layout,bits,a,runtime=self.root,source_map=self.path)
+        expected=np.frombuffer(raw,np.uint8,offset=320).reshape(-1,144)[~self.mask]
+        for path, slots in ((a,self.slots),(b,new)):
+            rows=np.fromfile(path,np.uint8).reshape(-1,4096)[:,:4032].reshape(-1,144)
+            np.testing.assert_array_equal(rows[slots[~self.mask]],expected)
+        with a.open("rb") as src, b.open("rb") as dst:
+            def verify(spec=layout):
+                return reuse.verify_pair(self.root,rec,src.fileno(),dst.fileno(),spec)
+            self.assertEqual(verify()["target_cold_sha256"],digest)
+            with self.assertRaisesRegex(ValueError,"layout mismatch"): verify(self.layout)
+            b.chmod(0o600)
+            with b.open("r+b") as out: out.write(bytes([rows[0,0]^1]))
+            b.chmod(0o400)
+            with self.assertRaisesRegex(ValueError,"content"): verify()
+
     def test_bucket_payload_corruption(self):
         with contextlib.ExitStack() as stack:
             snapshot = cl.preflight(self.layout,self.bits,self.n,self.h)

@@ -53,9 +53,33 @@ def verify(fd, root, source, layout):
           body["code_sha"] == code_sha() and body["target_bytes"] == st.st_size and
           (body["target_device"],body["target_inode"]) == (st.st_dev,st.st_ino) and
           not st.st_mode & 0o222, "cold proof binding")
+    return verify_content(fd, st, body)
+
+
+def sidecar(path):
+    return Path(str(path) + ".receipt.json")
+
+
+def receipt(path, st):
+    fd = os.open(sidecar(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o222 and info.st_size <= 16384,
+              "invalid cold receipt file")
+        body = json.load(f)
+    check(body["target_bytes"] == st.st_size and body["mask_sha256"] == cl.MASK_PIN and
+          (body["target_device"], body["target_inode"]) == (st.st_dev, st.st_ino) and
+          stat.S_ISREG(st.st_mode) and not st.st_mode & 0o222, "cold receipt binding")
+    return body
+
+
+def verify_content(fd, st, body):
     digest = hashlib.sha256()
     for offset in range(0,st.st_size,8<<20):
-        digest.update(os.pread(fd,min(8<<20,st.st_size-offset),offset))
+        size = min(8<<20,st.st_size-offset)
+        data = os.pread(fd,size,offset)
+        check(len(data) == size, "short cold proof read")
+        digest.update(data)
     check(digest.hexdigest()==body["target_cold_sha256"] and cl.identity(os.fstat(fd))==cl.identity(st),
           "cold proof content")
     return body

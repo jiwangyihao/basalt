@@ -169,6 +169,10 @@ class Buckets:
         dest = slots(self.snapshot, self.written // RECORD.itemsize, len(plain))
         if directory is not None:
             directory[plain] = dest
+        self.stage_slots(rows, plain, dest)
+
+    def stage_slots(self, rows, plain, dest):
+        check(len(plain) == len(dest), "cold destination count")
         if not len(dest):
             return
         # At most 128 buckets; one byte keys keep stable sorting cache-local.

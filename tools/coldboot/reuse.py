@@ -106,9 +106,23 @@ def verify_pair(root, rec, original, target, layout):
     if os.path.samestat(source,os.fstat(target)):
         check(rec.get("layout_sha256") == layout.get("sha256"), "leased layout mismatch")
         return None
-    check("cold_identity" in rec, "unverified leased cold identity")
-    check(rec.get("cold_layout")=="original" and layout["kind"]=="reordered", "original source required")
-    return cold_proof.verify(target,root,source,layout)
+    pin = rec.get("layout_sha256")
+    check(layout["kind"] == "reordered" and rec.get("cold_layout", "original") ==
+          ("original" if pin is None else "reordered"), "invalid cold layout pair")
+    st = os.fstat(target)
+    try:
+        body = cold_proof.receipt(os.readlink(f"/proc/self/fd/{target}"), st)
+    except FileNotFoundError:
+        check("cold_identity" in rec, "unverified leased cold identity")
+        check(pin is None, "legacy proof requires original source")
+        return cold_proof.verify(target,root,source,layout)
+    check(body["source_layout_sha256"] == pin and body["target_layout_sha256"] == layout["sha256"],
+          "cold receipt layout mismatch")
+    if rec.get("cold_sha256"):
+        check(body["source_cold_sha256"] == rec["cold_sha256"], "cold source digest mismatch")
+    if "source_identity" in body:
+        check(body["source_identity"] == list(cl.identity(source)), "cold source identity mismatch")
+    return cold_proof.verify_content(target, st, body)
 
 
 def rewrite(d, hfd, bits, layout, n, h, snapshot=None):
