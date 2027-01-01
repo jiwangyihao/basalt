@@ -1,8 +1,68 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/core/profile_learning.hpp"
+#include "basalt/platform/kv_lease.hpp"
 
 namespace basalt::models::deepseek41 {
+
+int64_t Session::keeper_prefix(const int32_t* ids, int64_t limit, bool publish) {
+#ifdef __linux__
+    using namespace basalt::platform::keeper;
+    const char* source = std::getenv("BASALT_KEEPER_SOURCE_SHA256");
+    const char* layout = std::getenv("BASALT_KEEPER_MAP_SHA256");
+    if (!std::getenv("BASALT_KV_SOCKET") || !source || !layout || !ops_ || split_ || limit <= 0) return 0;
+    if (publish && (limit != kv_valid_ || int64_t(hist_.size()) != limit ||
+                    !prefillp::may_save(limit, whole_from_) || !std::equal(hist_.begin(), hist_.end(), ids))) return 0;
+
+    std::ostringstream abi;
+    abi << "ds41-kv-v1:" << source << ":" << layout << ":" << m_.projection_digest << ":"
+        << ctxp::cell_format(m_.cache_format()) << ":" << ctxp::latent_row_bytes(m_.cache_format()) << ":"
+        << ctxp::index_row_bytes(m_.cache_format()) << ":" << kWindowSlots << ":" << kTopK << ":"
+        << g_.n_head << ":" << g_.head_dim << ":" << g_.window << ":" << g_.idx_heads << ":"
+        << g_.idx_dim << ":" << g_.idx_top_k << ":" << g_.rope_dim << ":" << std::hexfloat
+        << g_.rope_base << ":" << g_.comp_rope_base << ":" << g_.yarn_factor << ":" << g_.yarn_beta_fast
+        << ":" << g_.yarn_beta_slow << ":" << g_.yarn_orig_ctx;
+    for (int r : g_.compress_ratio) abi << ":" << r;
+    for (int layer : ctxp::kSplitCuts) abi << ":" << layer;
+    const auto spec = abi.str();
+    const auto identity = digest(spec.data(), spec.size());
+    if (identity.empty()) return 0;
+    std::istringstream candidates(publish ? std::to_string(limit) : Lease().lengths(identity));
+    core::OnDevice here(cs_[0].dev);
+    int64_t pos;
+    while (candidates >> pos) {
+        if (pos <= 0 || pos > limit) continue;
+        std::vector<core::DeviceRegion> regions;
+        op_[0]->prefix_regions(pos, regions);
+        size_t bytes = 0;
+        for (const auto& r : regions) bytes += r.bytes;
+        if (!bytes) return 0;
+        Lease lease;
+        auto* host = lease.map(publish, identity, ids, pos, bytes);
+        if (!host) continue;
+        std::string error;
+        if (!publish && !ensure_positions(pos, error)) return 0;
+        if (publish) sync_rewind(pos);
+        if (cudaStreamSynchronize((cudaStream_t) stream_on(0)) != cudaSuccess) return -1;
+        for (const auto& r : regions) {
+            auto result = publish ? core::device_copy(host, r.dev, r.bytes, cudaMemcpyDeviceToHost)
+                                  : core::device_copy(r.dev, host, r.bytes, cudaMemcpyHostToDevice);
+            if (result != cudaSuccess) return -1;
+            host += r.bytes;
+        }
+        lease.finish(publish);
+        if (!publish) {
+            cells_restored(pos);
+            set_history(ids, pos);
+            if (!running_restored(pos, nullptr).ok()) return -1;
+        }
+        return pos;
+    }
+#else
+    (void) ids; (void) limit; (void) publish;
+#endif
+    return 0;
+}
 
 void Session::between_requests() {
     const auto& opt = m_.tiers();

@@ -39,6 +39,8 @@
     }
   ],
   "env": {
+    "BASALT_KV_DIR": "kv-cache",
+    "BASALT_KV_MIB": "8192",
     "BASALT_SHARED_POOL_MIB": "6144",
     "BASALT_WAVE_CACHE_MIB": "6144",
     "BASALT_DIRECT_LAYOUT": "1",

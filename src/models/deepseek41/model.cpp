@@ -1,4 +1,5 @@
 #include "basalt/platform/keeper.hpp"
+#include "basalt/platform/kv_lease.hpp"
 #ifdef SHARDSPRINT_EXT
 #include "hooks.hpp"
 #endif
@@ -1081,6 +1082,20 @@ bool DsModel::load_proj_edit_device(const std::string& path, std::string& err) {
         return false;
     }
     const size_t bytes = host.bases.size() * sizeof(float);
+#ifdef __linux__
+    if (std::getenv("BASALT_KV_SOCKET")) {
+        const auto append = [&](const auto& v) {
+            projection_digest += platform::keeper::digest(v.data(), v.size() * sizeof(v[0]));
+        };
+        projection_digest.clear();
+        append(host.bases);
+        append(host.basis_offset);
+        append(host.basis_rank);
+        append(host.layer_basis);
+        append(host.scale_wo_b);
+        append(host.scale_shexp);
+    }
+#endif
     const int nc = cards();
     auto cleanup = [&] {
         for (size_t j = 0; j < proj_edit_.d_bases.size(); ++j) {

@@ -656,6 +656,18 @@ Flow Request::restore() {
     }
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
+        resume = keeper_prefix(n - 1, false);
+        if (resume < 0) {
+            emit_err("KV lease device transfer failed");
+            return Flow::error;
+        }
+        if (resume) {
+            from_live = true;
+            runtime_.live.assign(ids32.begin(), ids32.begin() + resume);
+            runtime_.live_imgs.clear();
+            trace_request.source = "keeper";
+            trace_request.restored = resume;
+        }
         runtime_.checks.clear();
     }
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too

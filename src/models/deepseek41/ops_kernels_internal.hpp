@@ -209,6 +209,17 @@ public:
         }
     }
     size_t cache_bytes(int64_t positions) const override;
+    void prefix_regions(int64_t positions, std::vector<core::DeviceRegion>& out) const override {
+        for (size_t i = 0; i < pk_.size(); ++i) {
+            if (pk_[i].empty()) continue;
+            // Exclude the spare row: it may belong to a different continuation.
+            const size_t rows = positions / g_.compress_ratio[i];
+            if (!rows) continue;
+            out.push_back({comp_kv_[i], rows * lat_b_});
+            out.push_back({comp_ik_[i], rows * idx_b_});
+        }
+        turn_regions(out);
+    }
     bool copy_prefix(const LayerOps& from, int64_t positions, void* src_stream, void* dst_stream, std::string& err) override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;

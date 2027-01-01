@@ -608,6 +608,8 @@ def main() -> int:
     # needs the engine is checked after, while the page is already up
     try:
         check_start(settings)
+        from serve import kv_keeper
+        kv_keeper.start()
     except ValueError as e:
         fail(str(e))
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):

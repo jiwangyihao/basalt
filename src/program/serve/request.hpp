@@ -269,6 +269,7 @@ protected:
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }
+    virtual int64_t keeper_prefix(int64_t, bool) { return 0; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}
 };

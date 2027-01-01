@@ -174,6 +174,7 @@ public:
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
+    int64_t keeper_prefix(const int32_t* ids, int64_t limit, bool publish) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
 

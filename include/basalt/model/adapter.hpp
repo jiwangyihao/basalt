@@ -517,6 +517,8 @@ public:
     }
     virtual bool reuses_restored_cells() const { return false; }
     /// Reuse only buffers physically restored into this session, bounded by the first subsequent rewrite.
+    /// Positive: prefix length; zero: miss; negative: device transfer failed.
+    virtual int64_t keeper_prefix(const int32_t*, int64_t, bool) { return 0; }
     virtual Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                      core::ConversationKvReuse&, size_t* reused_bytes) {
         if (reused_bytes) *reused_bytes = 0;

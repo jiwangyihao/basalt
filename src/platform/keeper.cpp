@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include "basalt/platform/kv_lease.hpp"
 #include <dlfcn.h>
 #ifndef KEEPER_CPU_PROBE
 #include <cuda.h>
@@ -110,23 +111,6 @@ bool mount_pool(const std::string& key, const std::string& name, Pool& p, bool o
     if (view == MAP_FAILED) return false;
     p.base = static_cast<const uint8_t*>(view); return true;
 }
-
-bool sha256(const void* data, size_t length, std::string& digest) {
-    static void* lib = dlopen("libcrypto.so.3", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return false;
-    using Digest = unsigned char* (*)(const unsigned char*, size_t, unsigned char*);
-    const auto hash = reinterpret_cast<Digest>(dlsym(lib, "SHA256"));
-    unsigned char result[32];
-    if (!hash || !hash(reinterpret_cast<const unsigned char*>(data), length, result)) return false;
-    constexpr char hex[] = "0123456789abcdef";
-    digest.resize(64);
-    for (size_t i = 0; i < sizeof(result); ++i) {
-        digest[2*i] = hex[result[i] >> 4];
-        digest[2*i+1] = hex[result[i] & 15];
-    }
-    return true;
-}
-
 
 struct Generation {
     std::map<std::string, Pool> pools;

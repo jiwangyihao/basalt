@@ -194,6 +194,8 @@ Flow Request::read_prompt() {
             }
             if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
             if (flow != Flow::proceed) return flow;
+            if (!cancelled && at == n - 1 && at > read_from)
+                keeper_prefix(defer_read >= 0 ? defer_read : std::min(at, fold_p0), true);
         }
         mark_first_phase(FirstTokenTiming::Other);
         if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;

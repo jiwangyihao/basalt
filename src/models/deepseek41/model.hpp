@@ -102,6 +102,7 @@ public:
     bool resolve_context(int64_t requested, std::string& err);
     /// The caches' format (--kv); set before resolve_context.
     CacheFormat cache_format() const { return cache_format_; }
+    std::string projection_digest = "none";
     void set_cache_format(CacheFormat f) { cache_format_ = f; }
 
     const Pack& pack() const { return pack_; }
