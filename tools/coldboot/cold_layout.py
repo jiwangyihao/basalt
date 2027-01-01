@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import hashlib
+import math
+import time
 import fcntl
 import struct
 import os
@@ -64,7 +66,7 @@ def slots(snapshot, offset, count):
     return np.frombuffer(data, "<u4")
 
 
-def scan_map(layout, bits, n, h, emit):
+def scan_map(layout, bits, n, h, emit, *, io=None):
     validate_config(layout)
     check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == MASK_PIN, "Hot50 mask pin")
     mask = np.frombuffer(bits, np.uint8)
@@ -76,7 +78,7 @@ def scan_map(layout, bits, n, h, emit):
 
         for start in range(0, n, MIB):
             count = min(n-start, MIB)
-            block = np.fromfile(f, "<u4", count)
+            block = (io.read if io else np.fromfile)(f, "<u4", count)
             check(len(block) == count, "short cold map")
             digest.update(block)
             hot = block == HOT
@@ -163,11 +165,52 @@ def write_all(dst, data):
         view = view[written:]
 
 
+class ReorderIO:
+    """One monotonic budget for all offline reads and writes, with bounded idle credit."""
+    def __init__(self, mib_per_sec):
+        check(math.isfinite(mib_per_sec) and mib_per_sec >= 0, "invalid I/O rate")
+        self.rate = mib_per_sec * MIB
+        check(math.isfinite(self.rate) and (not self.rate or self.rate >= 1), "invalid byte rate")
+        self.chunk = max(4096, int(min(MIB, self.rate / 20)))
+        self.deadline = time.monotonic()
+        self.total = 0
+
+    def pieces(self, data):
+        view = memoryview(data).cast("B")
+        for offset in range(0, len(view), self.chunk):
+            piece = view[offset:offset+self.chunk]
+            now = time.monotonic()
+            self.deadline = max(self.deadline, now - self.chunk / self.rate) + len(piece) / self.rate
+            while now < self.deadline:
+                time.sleep(self.deadline - now)
+                now = time.monotonic()
+            self.total += len(piece)
+            yield piece
+
+    def read(self, f, dtype, count):
+        if not self.rate:
+            return np.fromfile(f, dtype, count)
+        result = np.empty(count, dtype=dtype)
+        for piece in self.pieces(result):
+            while piece:
+                got = f.readinto(piece)
+                check(got, "short paced read")
+                piece = piece[got:]
+        return result
+
+    def write(self, f, data):
+        if not self.rate:
+            return write_all(f, data)
+        for piece in self.pieces(data):
+            write_all(f, piece)
+
+
 class SlotBuckets:
-    def __init__(self, stack, root, n, h):
+    def __init__(self, stack, root, n, h, *, io=None):
+        self.io = io
         self.count = n-h
         self.width = ((self.count+28*BUCKETS-1)//(28*BUCKETS))*28
-        self.files = [stack.enter_context(tempfile.TemporaryFile(dir=root, buffering=MIB))
+        self.files = [stack.enter_context(tempfile.TemporaryFile(dir=root, buffering=0 if io and io.rate else MIB))
                       for _ in range(0, self.count, self.width)]
         self.crcs = [0] * len(self.files)
         self.written = 0
@@ -187,7 +230,10 @@ class SlotBuckets:
         for bucket, size in enumerate(np.bincount(groups)):
             if size:
                 data = memoryview(slab[offset:offset+size]).cast("B")
-                check(self.files[bucket].write(data) == len(data), "short bucket write")
+                if self.io:
+                    self.io.write(self.files[bucket], data)
+                else:
+                    check(self.files[bucket].write(data) == len(data), "short bucket write")
                 self.crcs[bucket] = zlib.crc32(data, self.crcs[bucket])
                 self.written += len(data)
                 offset += size
@@ -203,7 +249,7 @@ class SlotBuckets:
         crc = 0
         for start in range(0, count, 65536):
             nr = min(count-start, 65536)
-            batch = np.fromfile(f, RECORD, nr)
+            batch = (self.io.read if self.io else np.fromfile)(f, RECORD, nr)
             check(len(batch) == nr, "truncated bucket")
             crc = zlib.crc32(batch, crc)
             ids = batch["slot"]
@@ -224,7 +270,7 @@ class SlotBuckets:
         for i in range(len(self.files)):
             pages = self._scatter(i)
             digest.update(pages)
-            write_all(dst, pages)
+            (self.io.write if self.io else write_all)(dst, pages)
             del pages
             os.posix_fadvise(dst.fileno(), 0, dst.tell(), os.POSIX_FADV_DONTNEED)
         return digest.hexdigest()

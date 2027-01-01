@@ -733,13 +733,14 @@ bool PleReader::gather(Coalesced& win,const int32_t* ids,size_t n) const {
     return true;
 }
 
-bool PleReader::coalesce(Coalesced& win, const std::function<bool()>& stop){
+bool PleReader::coalesce(Coalesced& win, const std::function<bool()>& stop,
+                         const std::function<void(uint64_t)>& progress) {
     auto& m=*impl_;
     const int gap=ple_setting("BASALT_PLE_COALESCE_GAP_KIB",128,0,1024);
     const int maxkb=ple_setting("BASALT_PLE_COALESCE_MAX_KIB",1024,4,1024);
     const int qd=ple_setting("BASALT_PLE_COALESCE_QD",4,1,32);
     const double start=now_us();
-    bool ok=win.fill(m.split.fd,m.split.cs,gap,maxkb,qd,stop);
+    bool ok=win.fill(m.split.fd,m.split.cs,gap,maxkb,qd,stop,progress);
     const double elapsed=now_us()-start;
     if(win.halve){std::fprintf(stderr,"PLE_HALF tokens=%d unique=%zu\n",win.tokens,win.slots.size());return false;}
     if(ok) win.record(m.split.N-m.split.H,m.split.cs/PAGE);

@@ -107,7 +107,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                             }
                             if (!valid) break;
                             const auto start = std::chrono::steady_clock::now();
-                            const bool filled = m_.engram_reader().coalesce(*p, skip_window);
+                            const bool filled = m_.engram_reader().coalesce(*p, skip_window, r.sorted_progress);
                             if (auto* cost = r.engram_cost) {
                                 cost->exposed_us += std::chrono::duration<double, std::micro>(
                                     std::chrono::steady_clock::now() - start).count();

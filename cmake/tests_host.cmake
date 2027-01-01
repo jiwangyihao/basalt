@@ -706,6 +706,10 @@ set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSO
 add_executable(keeper_admission_test tests/program/keeper_admission_test.cpp)
 target_include_directories(keeper_admission_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 basalt_cpu_test(NAME keeper_admission_test COMMAND keeper_admission_test)
+
+add_executable(ple_progress_test tests/program/ple_progress_test.cpp)
+target_include_directories(ple_progress_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_cpu_test(NAME ple_progress_test COMMAND ple_progress_test)
 add_executable(ple_cancel_test tests/ngram/ple_cancel_test.cpp src/ngram/ple_reader.cpp)
 target_link_libraries(ple_cancel_test PRIVATE platform warnings Threads::Threads)
 target_include_directories(ple_cancel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

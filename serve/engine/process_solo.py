@@ -12,7 +12,7 @@ from serve.api.logprobs import parse_line as logprob_line, token as logprob_toke
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
-from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
+from serve.engine.process_control import ProgressDeadline, ple_generation, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 from serve.engine.request_trace import trace_keys
 
@@ -115,14 +115,16 @@ class EngineSolo:
                                              pin_session=pin_session, stamps=stamps)
             return
         self._start_read()
+        ple_gen = ple_generation(getattr(self, "info", None))
+        progress_key = f" ple_gen={ple_gen}" if ple_gen else ""
         if text is not None:
             body = text.text
             clip = " clip=1" if text.clip else ""
-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}{clip} "
+            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}{progress_key}{clip} "
                        f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
         else:
-            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)} {embeddings}" if embeddings else \
-                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}"
+            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}{progress_key} {embeddings}" if embeddings else \
+                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}{progress_key}"
             cached = getattr(ids, "geni_str", None)
             id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
             payload = f"{head} {id_text}\n"
@@ -137,7 +139,7 @@ class EngineSolo:
         if stamps is not None:                            # the engine reads the prompt from here on
             stamps.setdefault("admitted", time.time())
         done = False
-        clock = ProgressDeadline(self.silence_s, len(ids))
+        clock = ProgressDeadline(self.silence_s, len(ids), ple_gen=ple_gen)
         beat = time.monotonic()
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
@@ -175,6 +177,7 @@ class EngineSolo:
                     wait = min(wait, clock.deadline() - time.monotonic())
                     if wait <= 0:
                         done = True                       # nothing is listening: no STOP, no drain
+                        clock.report_timeout()
                         raise self._silent(f"the engine said nothing for "
                                            f"{time.monotonic() - clock.progress_at:.0f} s during "
                                            "the request", run)
@@ -239,6 +242,9 @@ class EngineSolo:
                         text.set_counted(int(f[1]), int(f[2]), self.max_context)
                         clock.pt(int(f[1]), int(f[2]))
                     yield None
+                elif line.startswith("PLEPROG "):
+                    if clock.ple(line):
+                        yield None
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
-from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _attach_wake, _WAKE
+from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ple_generation, ProgressPump, _NO_LINE, _attach_wake, _WAKE
 from .request_trace import trace_keys
 from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
@@ -121,8 +121,13 @@ class EngineBatch:
                 meet, turns = self._meet(handle, self.gen, adapter) if adapter else self._meet(handle, self.gen)
                 epoch = snap
 
+        ple_gen = None
+
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + trace_keys(cancel) + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
+            nonlocal ple_gen
+            ple_gen = ple_generation(self.info)
+            progress_key = f" ple_gen={ple_gen}" if ple_gen else ""
+            return keys + trace_keys(cancel) + progress_key + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
             return not embeddings or self.info.get("prefill_yield_media") == 1
@@ -287,7 +292,7 @@ class EngineBatch:
                             return (self.waiting > 0 or getattr(self, "prefix_waiting", 0) > 0
                                     or getattr(self, "prompt_waiting", 0) > 0)
                     for x in self._control(cancel, token, stop_when=others, stop_soon=stop_soon,
-                                           prompt_len=size()):
+                                           prompt_len=size(), ple_gen=ple_gen):
                         if pending:
                             sync_resume(run0)
                         while pending:
@@ -485,7 +490,7 @@ class EngineBatch:
                                     (passing := self._shorter_waiting(self._unread(reading), pass_room()))):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
-                        for x in self._control(cancel, token, idle=ask_yield, prompt_len=size()):
+                        for x in self._control(cancel, token, idle=ask_yield, prompt_len=size(), ple_gen=ple_gen):
                             if pending:
                                 sync_resume(admit0)
                             while pending:
@@ -577,6 +582,7 @@ class EngineBatch:
                     try:
                         line = pump.next()
                     except DeadlinePassed:
+                        clock.report_timeout(run.batch_progress)
                         raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
                     if self._run is not run:
                         raise EngineDied("the engine restarted during the request")

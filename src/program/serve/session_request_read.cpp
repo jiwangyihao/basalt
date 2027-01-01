@@ -3,6 +3,7 @@
 #include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
+#include "basalt/protocol.hpp"
 
 #include <array>
 #include <iterator>
@@ -550,6 +551,13 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!geni && blocks_.empty() && !batch_running) {
                 pr.contiguous_text = pr.total_tokens;
                 pr.sorted_window = &sorted_window_;
+                if (!ple_progress.generation.empty()) {
+                    pr.sorted_progress = [this, start = pr.pos](uint64_t done) {
+                        if (ple_progress.due(start, done, PleProgress::Clock::now()))
+                            basalt::protocol::emit("PLEPROG %s %lld %llu\n", ple_progress.generation.c_str(),
+                                                   (long long) start, (unsigned long long) done);
+                    };
+                }
             }
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
             if (keeper_enabled()) {

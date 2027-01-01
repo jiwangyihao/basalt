@@ -60,7 +60,8 @@ struct Coalesced {
         return it==slots.end() || *it!=slot ? nullptr : data.data()+144*(it-slots.begin());
     }
     // Input is the packed physical slot, never the logical model row.
-    bool fill(int source, uint64_t file_bytes,int gap_kib,int max_kib,int qd, const std::function<bool()>& stop = {}) {
+    bool fill(int source, uint64_t file_bytes,int gap_kib,int max_kib,int qd, const std::function<bool()>& stop = {},
+              const std::function<void(uint64_t)>& progress = {}) {
         io_us=0; merged_reads=0;
         valid=false; cancelled=false; halve=false; pages=bytes=reads=0; access=slots.size();
         if (!leased || slots.size()>limit || gap_kib<0 || gap_kib>1024 || max_kib<4 || max_kib>1024 || max_kib%4 || qd<1 || qd>32) return false;
@@ -123,8 +124,15 @@ struct Coalesced {
         // Each worker has at most one synchronous direct read in flight.
         try {
             for(int i=0;i<qd && !failed && !stopped();++i) workers.emplace_back(worker);
-            while(!cancelled && !failed && completed < ranges.size()) {
+            size_t reported = 0;
+            while (!cancelled && !failed) {
+                const size_t done = completed.load();
+                if (done >= ranges.size()) break;
                 if (stopped()) break;
+                if (progress && done > reported) {
+                    progress(done);
+                    reported = done;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }

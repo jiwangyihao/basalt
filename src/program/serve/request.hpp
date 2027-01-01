@@ -3,6 +3,7 @@
 
 #include "prefix_anchor.hpp"
 #include "keeper_admission.hpp"
+#include "ple_progress.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -52,6 +53,7 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     std::string req_id;
+    PleProgress ple_progress;
     basalt::model::EngramCost engram_cost{};
     int64_t queued_us = -1;
     Clock::time_point trace_start{};

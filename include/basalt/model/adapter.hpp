@@ -209,6 +209,7 @@ struct PrefillCallbacks {
 struct PrefillRequest : PrefillCallbacks {
     int contiguous_text=0; // guaranteed readable token span, not a workspace estimate
     std::shared_ptr<ngram::Coalesced>* sorted_window=nullptr;
+    std::function<void(uint64_t)> sorted_progress;  ///< Completed physical ranges, on the request thread.
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;

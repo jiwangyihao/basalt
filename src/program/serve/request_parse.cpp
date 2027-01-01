@@ -12,6 +12,7 @@ namespace basalt::program::serve {
 Flow Request::parse() {
     trace_start = Clock::now();
     req_id.clear();
+    ple_progress = {};
     queued_us = -1;
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
@@ -94,6 +95,12 @@ Flow Request::parse() {
                     std::puts("ERR invalid req_id"); return Flow::next;
                 }
                 req_id = value;
+                continue;
+            }
+            if (key == "ple_gen") {
+                if (!ple_progress.bind(tok.substr(eq + 1))) {
+                    std::puts("ERR invalid ple_gen"); return Flow::next;
+                }
                 continue;
             }
             if (key == "queued_us") {

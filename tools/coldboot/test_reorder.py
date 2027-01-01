@@ -121,6 +121,38 @@ class Reorder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"already exists"):run()
         self.assertEqual(target.read_bytes(),reference)
 
+    def test_aggregate_pacing(self):
+        clock = [0.]
+        def sleep(seconds):
+            self.assertLessEqual(seconds, .051)
+            clock[0] += seconds
+        with patch.object(cl.time, "monotonic", side_effect=lambda: clock[0]), patch.object(cl.time, "sleep", sleep):
+            pace = cl.ReorderIO(4)
+            raw = bytes(2*cl.MIB)
+            block = pace.read(io.BytesIO(raw), np.uint8, len(raw))
+            pace.write(io.BytesIO(), block)
+            self.assertAlmostEqual(clock[0], 1.)
+            self.assertEqual(pace.total, 4*cl.MIB)
+            clock[0] += 60
+            pace.write(io.BytesIO(), block)
+            self.assertGreaterEqual(clock[0], 61.44)  # no unbounded catch-up after idle
+            cl.ReorderIO(0).write(io.BytesIO(), block)
+            with self.assertRaisesRegex(ValueError, "short paced read"):
+                pace.read(io.BytesIO(b""), np.uint8, 1)
+        for bad in (-1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError): cl.ReorderIO(bad)
+
+    def test_idle_priority_fallback(self):
+        import build_reordered as builder
+        import subprocess
+        for error in (FileNotFoundError(), subprocess.CalledProcessError(1, "ionice"),
+                      subprocess.TimeoutExpired("ionice", 5)):
+            with patch.object(builder.subprocess, "run", side_effect=error):
+                self.assertFalse(builder.ionice_idle())
+        with patch.object(builder.subprocess, "run") as run:
+            self.assertTrue(builder.ionice_idle())
+            self.assertEqual(run.call_args.args[0], ["ionice", "-c", "3", "-p", str(os.getpid())])
+
     def test_full_reorder_admission(self):
         import build_reordered as builder
         import split
@@ -156,7 +188,17 @@ class Reorder(unittest.TestCase):
             with self.assertRaises(ValueError): second(None)
             with self.assertRaisesRegex(ValueError,"digest"): second(self.root/"new")
             with self.assertRaisesRegex(ValueError,"digest"): second(self.path,dict(layout,sha256="0"*64))
-            digest = second(self.path)
+            pace = cl.ReorderIO(64)
+            with patch.object(cl, "ReorderIO", return_value=pace) as init:
+                digest = builder.build(cl,b,layout,bits,a,runtime=self.root,block=4096,source_map=self.path,
+                                       io_mib_per_sec=64)
+                init.assert_called_once_with(64)
+            count = self.n-self.h
+            # Two maps, old slots and permutation (write + read), pairs (write + read),
+            # source + target, temporary bucket records (write + read), mask and receipt.
+            expected_io = (self.n*8 + count*(32+2*cl.RECORD.itemsize) + 2*a.stat().st_size +
+                           len(self.bits) + (self.root/"b.receipt.json").stat().st_size)
+            self.assertEqual(pace.total, expected_io)
             (self.root/"a.receipt.json").unlink()
             rec = dict(cold_layout="reordered",layout_sha256=self.pin,mask_sha256=cl.MASK_PIN,cold_sha256=first)
             (self.root/"verified.json").write_text(json.dumps(rec))

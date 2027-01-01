@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import queue
+import re
+import secrets
+import sys
 import subprocess
 import threading
 import time
@@ -72,6 +75,10 @@ PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
 
 
+def ple_generation(info):
+    return secrets.token_hex(8) if (info or {}).get("ple_progress") == 1 else None
+
+
 class ProgressDeadline:
     """The silence allowance of one request: only genuine progress moves its deadline.
 
@@ -84,7 +91,7 @@ class ProgressDeadline:
     past its high-water position, remains progress while this request waits.
     """
 
-    def __init__(self, silence_s, prompt_len: int = 0, now=None) -> None:
+    def __init__(self, silence_s, prompt_len: int = 0, now=None, *, ple_gen=None) -> None:
         self.silence = float(silence_s or 0.0)
         self.allow = (self.silence + min(int(prompt_len), PP_CHUNK_MAX) / PP_FLOOR_TOK_S
                       if self.silence else 0.0)
@@ -93,6 +100,27 @@ class ProgressDeadline:
         self._read = 0
         self._live = None
         self._pt = None
+        self.ple_gen = ple_gen
+        self.ple_position = (-1, 0)
+        self.phase = "admit"
+
+    def ple(self, line):
+        match = re.fullmatch(r"PLEPROG ([0-9a-f]{16}) ([0-9]{1,10}) ([0-9]{1,10})", line)
+        if not match or match[1] != self.ple_gen or self.phase == "decode":
+            return False
+        start, completed = int(match[2]), int(match[3])
+        if not completed or start < self._read or (start, completed) <= self.ple_position:
+            return False
+        self.ple_position = (start, completed)
+        self.phase = "PLE_SORT"
+        self.advance()
+        return True
+
+    def report_timeout(self, batch_progress=0.0):
+        start, completed = self.ple_position
+        print(f"[server] engine_timeout phase={self.phase} last_s={self.progress_at:.6f} "
+              f"batch_s={batch_progress:.6f} now_s={self.now():.6f} allowance_s={self.allow:.3f} "
+              f"pp={self._read} ple_start={start} ple_completed={completed}", file=sys.stderr, flush=True)
 
     def advance(self, allow: float | None = None) -> None:
         """Genuine progress: move the deadline, optionally to the next chunk's allowance."""
@@ -105,6 +133,7 @@ class ProgressDeadline:
         read = int(read)
         if read <= self._read:        # repeated or lower: transport output, not progress
             return False
+        self.phase = "PP"
         chunk, self._read = read - self._read, read
         if self.silence > 0 and rate > 0:
             self.advance(allow=max(self.silence, PP_SLACK * chunk / rate))
@@ -117,6 +146,7 @@ class ProgressDeadline:
         position = int(position)
         if self._live is not None and position <= self._live[0]:
             return False
+        self.phase = "PL"
         self._live = (position, int(total) if total is not None else -1)
         self.advance()
         return True
@@ -145,6 +175,7 @@ class ProgressDeadline:
 
     def token(self) -> bool:
         """A T line: a generated token, which is progress by definition."""
+        self.phase = "decode"
         self.advance(allow=self.silence)
         return True
 
@@ -507,14 +538,14 @@ class EngineControl:
         self._kill_silent(proc)
         return EngineSilent(f"{what}; the server ended the engine")
 
-    def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0):
+    def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0, ple_gen=None):
         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
         as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
         beside the slots' windows sends no progress line."""
         stopped = False
         proc, lines = getattr(self, "proc", None), self.lines
-        clock = ProgressDeadline(self.silence_s, prompt_len)
+        clock = ProgressDeadline(self.silence_s, prompt_len, ple_gen=ple_gen)
         pump = ProgressPump(lines, clock, lambda: getattr(self, "batch_progress", 0.0))
         beat = time.monotonic()
         lp = None                                        # the P line of the next T line (logprobs)
@@ -532,6 +563,7 @@ class EngineControl:
                     line = pump.next()
                 except DeadlinePassed:
                     self._ctl_erred = True
+                    clock.report_timeout(getattr(self, "batch_progress", 0.0))
                     raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
                 if line is _NO_LINE:                 # no line within the wait: heartbeat/idle only
                     if cancel.is_set() and not stopped:
@@ -562,6 +594,10 @@ class EngineControl:
                         self._send("STOP")
                         stopped = True
                     yield False                              # a token (not a heartbeat)
+                elif line.startswith("PLEPROG "):
+                    if clock.ple(line):
+                        self._read_moved()
+                        yield None
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():

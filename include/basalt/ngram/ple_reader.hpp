@@ -87,7 +87,8 @@ public:
     /// Withdraw only this ticket from queued pages. Always collect afterwards to drain submitted I/O.
     void cancel(Ticket t);
     bool gather(Coalesced&, const int32_t*, size_t) const;
-    bool coalesce(Coalesced&, const std::function<bool()>& stop = {});
+    bool coalesce(Coalesced&, const std::function<bool()>& stop = {},
+                  const std::function<void(uint64_t)>& progress = {});
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err, bool spin = true, Cost* cost = nullptr);
