@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "decode_continuity.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
 #include "park_route.hpp"
@@ -304,6 +305,7 @@ public:
     double gap_offload_ms = 0;   ///< decode gaps: batch rounds' cpu_offload from the window parts, a running total, the offload inside gap_work_ms
     double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
     int64_t decode_tokens = 0;
+    uint64_t card_gen_total = 0;
     Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
     std::atomic<int> trace_state_{0};   ///< TRACE pending: 0 none, 1 dump requested, 2 refused (busy), 3 recorder
                                         ///< off (the reader thread sets it, trace_reply on the command thread clears it)
@@ -485,8 +487,10 @@ public:
     // <n>` at once, even while a request runs; `PMATCH <handle> [adapter=<name>]` then says what each
     // idle slot of that adapter holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
+        // Only a yielded read leaves an owned window here. PFREE releases it.
         std::vector<int32_t> ids;
         bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        std::shared_ptr<basalt::ngram::SortJob> sort_job;
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -630,6 +634,7 @@ public:
         double queue_ms = -1, admit_ms = -1, prompt_ms = 0;
         Clock::time_point trace_start{};
         Clock::time_point prefill_start{}, prefill_end{}, decode_start{};
+        DecodeContinuity continuity;
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, and the position of the turn checkpoint in that read (-1: none)

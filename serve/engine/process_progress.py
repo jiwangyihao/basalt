@@ -100,6 +100,8 @@ class EngineProgress:
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
+        if f[0] == "PP":
+            self._tl.committed = int(f[1])
         tl = self._tl
         tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
@@ -147,6 +149,7 @@ class EngineProgress:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
+        self._tl.committed = 0
         if yielded is not None:
             self._tl.state = {"yielded": yielded}
 

@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::ngram { struct Coalesced; }
+namespace basalt::ngram { struct Coalesced; struct SortJob; }
 namespace basalt {
 class GgufFile;
 }
@@ -209,6 +209,7 @@ struct PrefillCallbacks {
 struct PrefillRequest : PrefillCallbacks {
     int contiguous_text=0; // guaranteed readable token span, not a workspace estimate
     std::shared_ptr<ngram::Coalesced>* sorted_window=nullptr;
+    std::shared_ptr<ngram::SortJob>* sort_job = nullptr;
     std::function<void(uint64_t)> sorted_progress;  ///< Completed physical ranges, on the request thread.
     const int32_t* tokens = nullptr;
     int n_tokens = 0;

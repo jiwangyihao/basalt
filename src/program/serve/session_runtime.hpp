@@ -222,6 +222,7 @@ class SessionRequest final : public Request {
 public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
     ~SessionRequest() override;
+    void park_sort();
     int cap_slot_ = -1;
     std::shared_ptr<basalt::ngram::Coalesced> sorted_window_;
     uint64_t sampled_until_ = 0;

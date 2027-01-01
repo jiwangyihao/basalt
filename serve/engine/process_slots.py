@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 
@@ -15,6 +16,17 @@ from serve.engine.process_control import _WAKE
 # system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless
 # that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
+
+AGE_SECONDS = 30.0
+
+
+def control_first(pool, now):
+    # Stable FIFO among aged contenders; otherwise shortest remaining read.
+    return min(pool, key=lambda e: (0, e[4]) if len(e) > 4 and now - e[4] >= AGE_SECONDS else (1, e[0]))
+
+
+def schedule_event(reason, count=1, wait_ms=0):
+    print(f"[schedule] {reason}={count} wait_ms={wait_ms:.3f}", file=sys.stderr, flush=True)
 
 
 class EngineSlots:
@@ -325,7 +337,9 @@ class EngineSlots:
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
         Order queued reads by remaining work; never interrupt a long read for another long read."""
-        entry = [plen, int(after_epoch is not None), asked, plen]
+        entry = [plen, int(after_epoch is not None), asked, plen, time.monotonic()]
+        lock_wait = 0.0
+        overtaken = 0
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
             return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
@@ -338,8 +352,7 @@ class EngineSlots:
                 if all(self.slot_busy):
                     parked = [e for e in pool if e[1]]
                     if parked: pool = parked
-                # min is stable: identical remaining lengths retain arrival order.
-                first = min(pool, key=lambda e: e[0])
+                first = control_first(pool, time.monotonic())
                 return first is entry
             return not shorter() and (entry[1] or not self._behind_read(entry[0]))
         with self.slot_cv:
@@ -360,7 +373,11 @@ class EngineSlots:
                     return False
                 with self.slot_cv:
                     turn = eligible()
-                if turn and self.ctl.acquire(timeout=0.05):
+                started = time.monotonic()
+                granted = turn and self.ctl.acquire(timeout=0.05)
+                if turn:
+                    lock_wait += time.monotonic() - started
+                if granted:
                     with self.slot_cv:
                         behind = not eligible() or cancel.is_set()
                     if self.alive() and not getattr(self, "starting", False) and not behind:
@@ -379,12 +396,20 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
+                if acquired:
+                    self._tl.aged_read = time.monotonic() - entry[4] >= AGE_SECONDS
+                    overtaken = sum(len(e) > 4 and e[4] < entry[4] and (e[1] or not all(self.slot_busy))
+                                    for e in self.wait_lens)
                 self.wait_lens[:] = [e for e in self.wait_lens if e is not entry]
                 self.slot_cv.notify_all()
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
+        if overtaken:
+            schedule_event("runnable_overtaken", overtaken)
+        if lock_wait >= .001:
+            schedule_event("waiting_ctl", wait_ms=lock_wait * 1000)
         return True
 
     def _release_control(self):

@@ -82,6 +82,8 @@ protected:
     bool ids_ok{};
     bool from_text{};
     uint64_t held_handle{};   ///< the held prompt the ids start with (`#<handle>`; 0: none)
+    std::shared_ptr<basalt::ngram::SortJob> sort_job;
+    bool protect_first_chunk = false;
     int64_t n{};
     std::unique_ptr<basalt::program::grammar::Guard> gguard{};
     basalt::program::ScriptGuard script_guard{};
@@ -163,6 +165,7 @@ protected:
     }
     double decode_ms{};
     Clock::time_point d0{};
+    DecodeContinuity continuity;
     int64_t fresh{};
     int64_t read_n{};
     bool ram_out{};

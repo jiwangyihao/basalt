@@ -8,60 +8,74 @@
 namespace basalt::models::deepseek41 {
 
 void Session::prepare_sorted(const model::PrefillRequest& r, const std::function<bool()>& pump) {
-    const int batched = r.n_tokens;
-    if (!r.sorted_window || r.contiguous_text < batched || r.n_images || split_) return;
     using namespace basalt::ngram;
-    auto& win=*r.sorted_window;
-    const auto& en=m_.pack().engram;
-    const int cols=en.hash.n_cols();
-    const size_t width=en.layers.size()*size_t(cols);
-    const int threshold=ple_setting("BASALT_PLE_COALESCE_MIN_TOKENS",16384,1,1048576);
-    if (win && r.pos+batched>win->end) {
-        std::vector<uint8_t>().swap(win->data); win->slots.clear(); win->valid=false;
+    if (!r.sort_job || !r.sorted_window || r.contiguous_text < r.n_tokens || r.n_images || split_) return;
+    auto& job = *r.sort_job;
+    auto& win = *r.sorted_window;
+    win.reset();
+    const auto& en = m_.pack().engram;
+    const int cols = en.hash.n_cols();
+    const size_t width = en.layers.size() * size_t(cols);
+    if (job) {
+        const auto offset = r.pos - job->start;
+        if (offset < 0 || offset + r.n_tokens > int64_t(job->input.size()) ||
+            !std::equal(r.tokens, r.tokens + r.n_tokens, job->input.begin() + offset)) job.reset();
     }
-    const auto skip_window = [&] {
-        return (r.stop && r.stop()) || (r.yield_pending && r.yield_pending());
-    };
-    if ((!win || !win->valid) && !skip_window() && width && width<=48 && en.row_bytes==144 && en.hash.n_gram<=9 &&
-        r.contiguous_text>=threshold && Coalesced::available()>=(11ull<<29)) {
+    if (!job) {
+        const int threshold = ple_setting("BASALT_PLE_COALESCE_MIN_TOKENS", 16384, 1, 1048576);
+        if (!width || width > 48 || en.row_bytes != 144 || en.hash.n_gram > 9 ||
+            r.contiguous_text < threshold || Coalesced::available() < (11ull << 29)) return;
+        auto p = std::make_shared<Coalesced>();
+        if (!p->acquire()) return;
+        auto next = std::make_shared<SortJob>();
+        next->window = p;
+        next->start = r.pos;
+        next->input.assign(r.tokens, r.tokens + std::min(r.contiguous_text, Coalesced::window()));
         int32_t prev[8]{};
         const int np = en.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) {
             const auto q = r.pos - np + j;
             if (q >= 0 && q < int64_t(hist_.size())) prev[j] = hist_[q];
         }
-        async_sort([&](auto interrupted, auto report) {
+        // The model outlives all held prompts. The job joins before freeing its input.
+        auto read = [p, &en, &reader = m_.engram_reader(), prev, width, cols,
+                     input = next->input.data(), pos = r.pos, count = int(next->input.size()),
+                     batched = r.n_tokens](auto interrupted, auto report) {
             try {
-                auto p=win ? win : std::make_shared<Coalesced>();
-                int n=std::min(r.contiguous_text,Coalesced::window());
-                if(p->leased || p->acquire()) for(;n>=batched;n/=2){
-                    p->tokens=n; p->slots.clear();
-                    p->slots.reserve(width*n);
-                    std::vector<int32_t> ids(size_t(n)*cols);
-                    bool valid=true;
-                    for(size_t k=0;k<en.layers.size() && valid;++k){
-                        if (interrupted()) { valid = false; break; }
-                        engram_hash(en.hash,(int)k,r.tokens,n,r.pos,r.pos?prev:nullptr,ids.data());
-                        valid=m_.engram_reader().gather(*p,ids.data(),ids.size());
+                for (int n = count; n >= batched; n /= 2) {
+                    p->tokens = n;
+                    p->slots.clear();
+                    p->slots.reserve(width * n);
+                    std::vector<int32_t> ids(size_t(n) * cols);
+                    for (size_t k = 0; k < en.layers.size(); ++k) {
+                        if (interrupted()) return;
+                        engram_hash(en.hash, int(k), input, n, pos, pos ? prev : nullptr, ids.data());
+                        if (!reader.gather(*p, ids.data(), ids.size())) return;
                     }
-                    if (!valid) break;
-                    const auto start = std::chrono::steady_clock::now();
-                    const bool filled = m_.engram_reader().coalesce(*p, interrupted, report);
-                    if (auto* cost = r.engram_cost) {
-                        cost->exposed_us += std::chrono::duration<double, std::micro>(
-                            std::chrono::steady_clock::now() - start).count();
-                        cost->io_us += p->io_us;
-                        cost->coalesced_reads += p->merged_reads;
-                        if (filled) cost->dedup_hits += p->access - p->slots.size();
-                    }
-                    if (filled) { p->end = r.pos + n; win = p; break; }
-                    // An interrupted window must never reach the GPU.
-                    if (p->cancelled) { win.reset(); break; }
-                    if (!p->halve) break;
+                    if (reader.coalesce(*p, interrupted, report)) { p->end = pos + n; return; }
+                    if (p->cancelled || !p->halve) return;
                 }
-            } catch (const std::bad_alloc&) { win.reset(); }
-        }, skip_window, [&](uint64_t done) { if (r.sorted_progress) r.sorted_progress(done); }, pump);
+            } catch (const std::bad_alloc&) {}
+        };
+        if (!next->launch(read)) return;
+        job = std::move(next);
     }
+    const bool pending = job->task.valid();
+    const auto start = std::chrono::steady_clock::now();
+    const bool ready = job->resume([&] { return r.stop && r.stop(); },
+        [&] { return r.yield_pending && r.yield_pending(); },
+        [&](uint64_t done) { if (r.sorted_progress) r.sorted_progress(done); }, pump);
+    if (pending && r.engram_cost) r.engram_cost->exposed_us += std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - start).count();
+    if (!ready) return;
+    const auto& page = job->window;
+    if (pending && r.engram_cost) {
+        r.engram_cost->io_us += page->io_us;
+        r.engram_cost->coalesced_reads += page->merged_reads;
+        if (page->valid) r.engram_cost->dedup_hits += page->access - page->slots.size();
+    }
+    if (page->valid && r.pos + r.n_tokens <= page->end) win = page;
+    else job.reset();
 }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {

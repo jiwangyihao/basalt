@@ -38,6 +38,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    continuity.last = d0;
     if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
@@ -235,6 +236,7 @@ Flow Request::decode_loop(B& b) {
         std::string cerr;
         Clock::time_point emitted{};   // when the token line was out (the gap warning's gap point)
         double emit_ms_w = 0;          // the write itself, the gap warning's emit
+        const int64_t sent0 = produced_n;
         auto after_launch = [&] {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
@@ -252,11 +254,12 @@ Flow Request::decode_loop(B& b) {
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            if (!ppl) continuity.emit(emitted, produced_n - sent0, runtime_.card_gen_total);
             if (first_token_timing && produced_n > 0) first_token_timing->first_token(emitted);
             Host::mark(Host::kEmit);
         };
         b.count_round();
-        const int64_t sent0 = produced_n;
+
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {

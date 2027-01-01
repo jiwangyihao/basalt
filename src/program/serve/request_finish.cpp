@@ -266,6 +266,7 @@ Flow Request::complete() {
             sl.prefill_start = r0;
             sl.prefill_end = prefill_end;
             sl.decode_start = d0;
+            sl.continuity = continuity;
             sl.queue_ms = queue_ms;
             sl.admit_ms = admit_ms;
             sl.prompt_ms = prompt_ms;

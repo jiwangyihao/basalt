@@ -105,7 +105,10 @@ void Runtime::prompt_free_input(const std::string& cmd) {
             const auto again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
                 return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
             });
-            if (again != prompts.end()) replacement = again->first;
+            if (again != prompts.end()) {
+                replacement = again->first;
+                if (!again->second.sort_job) again->second.sort_job = std::move(it->second.sort_job);
+            }
             prompts.erase(it);
         }
         if (handle != 0) freed_partial_owners_.emplace_back(handle, replacement);

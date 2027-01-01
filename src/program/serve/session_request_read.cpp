@@ -12,6 +12,14 @@
 
 namespace basalt::program::serve {
 
+// Publish before the reply: the controller may immediately free or replace the handle.
+void SessionRequest::park_sort() {
+    if (!held_handle || !sort_job) return;
+    std::lock_guard<std::mutex> lk(rt_.gent_mu);
+    auto it = rt_.prompts.find(held_handle);
+    if (it != rt_.prompts.end()) it->second.sort_job = std::move(sort_job);
+}
+
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
 // cannot back (pool_admit) answers BWAIT while a slot runs: the server keeps the request queued until one ends.
 Flow SessionRequest::admit_room() {
@@ -54,6 +62,7 @@ Flow SessionRequest::admit_room() {
         basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
         if (capped) { ++rt_.cap_wait; rt_.cap_note(); }
         evidence::wait_again(trace_request);
+        park_sort();
         std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
@@ -427,7 +436,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::PrefillRequest pr;
         pr.sampled_until = &sampled_until_;
         pr.engram_cost = &engram_cost;
-        if (reading_slot >= 0 && runtime_.o.prompt_cache > 0) {
+        if (reading_slot >= 0 && runtime_.o.prompt_cache > 0 && !(protect_first_chunk && at == read_from)) {
             pr.yield_pending = [this, want = "BYIELD " + std::to_string(reading_slot)] {
                 std::unique_lock<std::mutex> lk(runtime_.in_mu, std::try_to_lock);
                 return lk && std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want) != runtime_.in_lines.end();
@@ -551,6 +560,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!geni && blocks_.empty() && !gs.beside) {
                 pr.contiguous_text = pr.total_tokens;
                 pr.sorted_window = &sorted_window_;
+                pr.sort_job = &sort_job;
                 if (!ple_progress.generation.empty()) {
                     pr.sorted_progress = [this, start = pr.pos](uint64_t done) {
                         if (ple_progress.due(start, done, PleProgress::Clock::now()))
@@ -675,6 +685,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                   (long long) at, r.message.c_str());
                 if (runtime_.o.kv_floor > 0) { ++rt_.cap_wait; rt_.cap_note(); }
                 evidence::wait_again(trace_request);
+                park_sort();
                 std::printf("BWAIT %d\n", runtime_.admit_slot);
                 runtime_.admit_slot = -1;
                 return Flow::next;
@@ -861,6 +872,7 @@ bool SessionRequest::yield_admission() {
     runtime_.pp_reached = std::max(runtime_.pp_reached, at);
     yielded_at = at;
     yielded_slot = b;
+    park_sort();
     cancelled = true;
     rt_.session().end_prompt();
     basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);

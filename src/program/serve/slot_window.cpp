@@ -375,12 +375,14 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
 void Runtime::slot_window_emit(int b, SlotWin& w) {
     if (w.reading || w.emitted) return;
     w.emitted = true;
+
     double emit_ms_w = 0;
     {
         const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    bs[(size_t) b].continuity.emit(Clock::now(), w.line.empty() ? 0 : w.kept, card_gen_total);
     if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
     if (auto& first = bs[(size_t) b].first_token_timing; first && !first->emitted && !w.line.empty()) {
         // the time before this window's round is the wait for a batch round
@@ -577,14 +579,16 @@ void Runtime::end_slot(int b, const char* fin) {
         basalt::log::info("basalt serve", "BDONE req_id=%s queue_ms=%.3f admit_ms=%.3f prompt_ms=%.3f decode_ms=%.3f "
                           "wall_ms=%.3f cancelled=%d engram_io_ms=%.3f engram_exposed_wait_ms=%.3f "
                           "engram_dedup_hits=%llu engram_prefetch_hits=%llu engram_coalesced_reads=%llu "
-                          "prefill_start_ms=%.3f prefill_end_ms=%.3f decode_start_ms=%.3f decode_end_ms=%.3f",
+                          "prefill_start_ms=%.3f prefill_end_ms=%.3f decode_start_ms=%.3f decode_end_ms=%.3f "
+                          "max_decode_gap_ms=%.3f zero_window_fraction=%.6f card_gen_total=%llu",
                           sl.req_id.c_str(), sl.queue_ms, sl.admit_ms, sl.prompt_ms,
                           sl.sum_ms + ms, wall + std::max(0.0, sl.queue_ms), int(std::strcmp(fin, "cancel") == 0),
                           sl.engram_cost.io_us / 1000, sl.engram_cost.exposed_us / 1000,
                           static_cast<unsigned long long>(sl.engram_cost.dedup_hits),
                           static_cast<unsigned long long>(sl.engram_cost.prefetch_hits),
                           static_cast<unsigned long long>(sl.engram_cost.coalesced_reads),
-                          stamp(sl.prefill_start), stamp(sl.prefill_end), stamp(sl.decode_start), stamp(decode_end));
+                          stamp(sl.prefill_start), stamp(sl.prefill_end), stamp(sl.decode_start), stamp(decode_end),
+                          sl.continuity.gap(decode_end), sl.continuity.zero_fraction(), (unsigned long long) card_gen_total);
     }
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
