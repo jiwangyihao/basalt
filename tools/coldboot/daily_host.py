@@ -21,7 +21,22 @@ from split import check
 BJT = dt.timezone(dt.timedelta(hours=8))
 
 
-def export(path, start, cutoff):
+def freeze(lines, out, stream_masks, mask_pin):
+    # The wire format does not carry a mask. Do not silently filter late streams.
+    streams = {}
+    digest = hashlib.sha256()
+    for line in lines:
+        key, *fields, payload = line.rstrip().split(b"|")
+        key = key.decode("ascii")
+        check(stream_masks.get(key) == mask_pin, "untrusted CR11 stream generation")
+        index = streams.setdefault(key, len(streams)+1)
+        record = struct.pack("<4I", index, *map(int, fields)) + bytes.fromhex(payload.decode("ascii"))
+        out.write(record)
+        digest.update(record)
+    return digest.hexdigest(), list(streams)
+
+
+def export(path, start, cutoff, stream_masks, mask_pin):
     uri = urllib.parse.urlsplit(os.environ["DATABASE_URL"])
     check(uri.scheme in ("postgres", "postgresql"), "expected PostgreSQL")
     env = {"PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=90000 -c lock_timeout=1000",
@@ -35,25 +50,20 @@ def export(path, start, cutoff):
     sql = f"""SET default_transaction_read_only = on;
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT current_setting('transaction_read_only');
-SELECT dense_rank() OVER (ORDER BY stream_id), frames, positions, cold_rows, encode(payload,'hex')
+SELECT encode(sha256(convert_to(stream_id::text,'UTF8')),'hex'), frames, positions, cold_rows, encode(payload,'hex')
 FROM engram_cooccur_batches
 WHERE received_at >= '{start.isoformat()}' AND received_at < '{cutoff.isoformat()}'
 ORDER BY received_at, stream_id, batch_seq;
 ROLLBACK;"""
-    digest = hashlib.sha256()
     with path.open("xb") as out, subprocess.Popen(
             ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v", "FETCH_COUNT=16", "-f", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as p:
         p.stdin.write(sql.encode())
         p.stdin.close()
         check(p.stdout.readline().strip() == b"on", "read-only transaction not confirmed")
-        for line in p.stdout:
-            *fields, payload = line.rstrip().split(b"|")
-            record = struct.pack("<4I", *map(int, fields)) + bytes.fromhex(payload.decode("ascii"))
-            out.write(record)
-            digest.update(record)
+        result = freeze(p.stdout, out, stream_masks, mask_pin)
         check(p.wait() == 0, "read-only export failed")
-    return digest.hexdigest()
+    return result
 
 
 def metrics(mapping, windows, perm=None, production=False):
@@ -110,7 +120,10 @@ def resolve(root, version="latest"):
     check(manifest["map_version"] == folder.name, "version mismatch")
     layout = dict(kind="reordered", path=str(folder/"map.bin"), sha256=manifest["map_sha256"])
     daily.cl.validate_config(layout)
-    return layout, manifest
+    pin = manifest["mask_sha256"]
+    check(manifest["identity_spec"]["mask"] == pin and Path(manifest["mask"]).is_absolute() and
+          re.fullmatch("[0-9a-f]{64}",pin), "manifest mask mismatch")
+    return dict(mask=manifest["mask"], mask_sha256=pin, cold_layout=layout), manifest
 
 
 def promote(root, folder):
@@ -144,9 +157,20 @@ def run(cfg, root, trial=False):
     cutoff = now if trial else now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = dt.datetime.fromisoformat(cfg["initial_bjt"])
     previous, pin, version = cfg["baseline"], cfg["baseline_sha256"], cfg["baseline_version"]
+    mask_pin = cfg["mask_sha256"]
+    check(start.utcoffset() == dt.timedelta(hours=8) and start.time() == dt.time(), "generation midnight")
+    check(cfg["identity_spec"]["mask"] == mask_pin and re.fullmatch("[0-9a-f]{64}", mask_pin)
+          and cfg["stream_masks"] and all(re.fullmatch("[0-9a-f]{64}", key) and value == mask_pin
+                                          for key,value in cfg["stream_masks"].items()), "generation binding")
     if not trial and os.path.lexists(root/"latest"):
         prior, m = resolve(root)
-        start = dt.datetime.fromisoformat(m["data_cutoff_bjt"])
+        check(m["identity_spec"] == cfg["identity_spec"] and m["purpose"] == "candidate" and
+              m["baseline_sha256"] == cfg["baseline_sha256"] and m["evaluation_sha256"] == cfg["evaluation_sha256"],
+              "latest belongs to another generation")
+        prior = prior["cold_layout"]
+        last = dt.datetime.fromisoformat(m["data_cutoff_bjt"])
+        check(last >= start, "latest before generation")
+        start = last
         previous, pin, version = prior["path"], prior["sha256"], m["map_version"]
     if cutoff <= start:
         return {"status":"up-to-date"}
@@ -154,10 +178,12 @@ def run(cfg, root, trial=False):
     with tempfile.TemporaryDirectory(dir=root) as work:
         stage = Path(work)
         raw = stage/"snapshot"
-        digest = export(raw, start, cutoff)
+        digest, streams = export(raw, start, cutoff, cfg["stream_masks"], mask_pin)
         if not raw.stat().st_size:
             return {"status":"empty"}
-        job = dict(snapshot=str(raw), mask=cfg["mask"], previous=previous, previous_sha256=pin,
+        job = dict(snapshot=str(raw), mask=cfg["mask"], mask_sha256=mask_pin, streams=streams,
+                   evaluation_sha256=cfg["evaluation_sha256"], baseline_sha256=cfg["baseline_sha256"],
+                   previous=previous, previous_sha256=pin,
                    previous_version=version, map_version=name, data_cutoff_bjt=cutoff.isoformat(),
                    start_bjt=start.isoformat(), purpose="format-test" if trial else "candidate",
                    run_id=str(uuid.uuid5(uuid.NAMESPACE_OID,pin+digest)), daily_sha256=digest,
@@ -177,7 +203,7 @@ def run(cfg, root, trial=False):
         if dest.exists():
             check((dest/"manifest.json").read_bytes()==(folder/"manifest.json").read_bytes(), "version collision")
             layout, _ = resolve(root,name)
-            with daily.cl.preflight(layout,Path(cfg["mask"]).read_bytes()): pass
+            with daily.cl.preflight(layout["cold_layout"],Path(cfg["mask"]).read_bytes(),mask_sha256=mask_pin): pass
         else:
             folder.rename(dest)
             daily.syncdir(layouts)

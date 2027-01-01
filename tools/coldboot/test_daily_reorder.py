@@ -24,7 +24,7 @@ class Daily(unittest.TestCase):
         m.start(); self.addCleanup(m.stop)
         identity = dict(model="fixture",hashParams={"seed":1},schema="CR11",mask=pin)
         self.cfg = dict(identity_spec=identity,previous="old",previous_version="v0",map_version="v1",
-                        mask="mask",purpose="format-test",previous_sha256=hashlib.sha256(self.old).hexdigest(),
+                        mask="mask",mask_sha256=pin,purpose="format-test",previous_sha256=hashlib.sha256(self.old).hexdigest(),
                         base_version="base",weights=dict(alpha=.2,half_life_days=14,K=32),
                         data_cutoff_bjt="2026-12-31T00:00:00+08:00",run_id=str(uuid.UUID(int=1)))
         self.freeze("public",[dict(identity_spec=identity,base_version="base",
@@ -106,6 +106,65 @@ class Daily(unittest.TestCase):
         d.ingest(path,dict(daily_sha256=hashlib.sha256(raw).hexdigest()),self.old,freq,split,held)
         self.assertEqual(list(freq[:4]),[0,1,2,0])
 
+    def test_explicit_mask(self):
+        with patch.object(d.cl, "MASK_PIN", "0"*64):
+            self.assertEqual(self.run_build()["mask_sha256"], self.cfg["mask_sha256"])
+        self.addCleanup((self.root/"v1").chmod, 0o700)
+        self.cfg.update(map_version="bad", mask_sha256="0"*64)
+        with self.assertRaisesRegex(ValueError, "identity"): self.run_build()
+
+    def test_generation_rejection(self):
+        import daily_host as host
+        pin = self.cfg["mask_sha256"]
+        cfg = dict(self.cfg, initial_bjt="2020-01-01T00:00:00+08:00", baseline="old",
+                   baseline_sha256="a"*64, baseline_version="base", evaluation_sha256="e"*64,
+                   stream_masks={"b"*64:pin})
+        folder = self.root/"layouts"/"previous"
+        folder.mkdir(parents=True)
+        m = dict(cfg, purpose="candidate", data_cutoff_bjt="2020-01-02T00:00:00+08:00",
+                 mask=str(self.root/"mask"), map_version=folder.name, map_sha256="d"*64)
+        path = folder/"manifest.json"
+        path.write_text(json.dumps(m))
+        before = path.read_bytes()
+        host.promote(self.root, folder)
+        def mixed(path, start, end, streams, mask):
+            with path.open("xb") as out:
+                return host.freeze([key*64+b"|1|1|1|01000080" for key in (b"b", b"c")], out, streams, mask)
+        with patch.object(host,"export",mixed), self.assertRaisesRegex(ValueError,"untrusted"):
+            host.run(cfg,self.root)
+        self.assertEqual((self.root/"latest").resolve(),folder)
+        self.assertEqual(path.read_bytes(),before)
+        cfg["baseline_sha256"] = "f"*64
+        with self.assertRaisesRegex(ValueError,"another generation"): host.run(cfg,self.root)
+
+    def test_evaluation_pin_and_hot(self):
+        import daily_host as host
+        f = self.root/"windows"
+        np.array([d.cl.HOT,4]*16,dtype="<u4").tofile(f)
+        cfg = dict(evaluation=str(f),baseline=str(self.root/"old"),evaluation_sha256="0"*64)
+        with self.assertRaisesRegex(ValueError,"evaluation digest"): host.evaluate(cfg,self.old,[1])
+        cfg["evaluation_sha256"] = hashlib.sha256(f.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError,"invalid evaluation rows"): host.evaluate(cfg,self.old,[1])
+
+    def test_formal_fragment(self):
+        import daily_host as host
+        import coldboot_formal as formal
+        self.run_build()
+        (self.root/"layouts").mkdir()
+        folder = self.root/"layouts/v1"
+        (self.root/"v1").rename(folder)
+        self.addCleanup(folder.chmod,0o700)
+        host.promote(self.root,folder)
+        fragment, m = host.resolve(self.root)
+        self.assertEqual(set(fragment), {"mask","mask_sha256","cold_layout"})
+        launch = self.root/"launch"
+        launch.write_text(json.dumps(dict(fragment, trunk_url="https://example.org/a",
+            engram_url="https://example.org/b", root="runtime", expert_profile="p", proj_edit="e")))
+        cfg = formal.config(launch)
+        self.assertEqual(cfg["cold_layout"]["sha256"],m["map_sha256"])
+        self.assertEqual(cfg["mask_sha256"], self.cfg["mask_sha256"])
+        self.assertEqual(cfg["mask"],self.root/"mask")
+
     def test_cr11(self):
         import struct
         def load(words):
@@ -151,6 +210,7 @@ class Host(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (folder/"map.bin").touch()
                 (folder/"manifest.json").write_text(json.dumps(dict(
+                    mask=str(root/"mask"), mask_sha256="a"*64, identity_spec={"mask":"a"*64},
                     map_version=folder.name, map_sha256="b"*64, algorithm="pack-2-1")))
                 host.promote(root, folder)
             host.prune(root, 2)
@@ -163,11 +223,12 @@ class Host(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = dict(initial_bjt="2020-01-01T00:00:00+08:00", baseline="map",
-                       baseline_sha256="a"*64, baseline_version="old", mask="mask", identity_spec={})
+                       baseline_sha256="a"*64, baseline_version="old", mask="mask", identity_spec={"mask":"b"*64},
+                       mask_sha256="b"*64,stream_masks={"c"*64:"b"*64},evaluation_sha256="d"*64)
             for body in (b"", b"data"):
-                def export(path, start, end):
+                def export(path, start, end, streams, pin):
                     path.write_bytes(body)
-                    return hashlib.sha256(body).hexdigest()
+                    return hashlib.sha256(body).hexdigest(), list(streams)
                 with patch.object(host, "export", export), patch.object(d,"build",return_value={"evaluation":{"passed":False}}), patch.object(
                         host, "evaluate", return_value={"passed":False}):
                     if body:

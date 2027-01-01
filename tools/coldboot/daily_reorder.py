@@ -58,8 +58,7 @@ def load(db, root, cfg, old):
         CREATE TABLE keys(stream TEXT,seq INTEGER,PRIMARY KEY(stream,seq)) WITHOUT ROWID;""")
     cutoff = dt.datetime.fromisoformat(cfg["data_cutoff_bjt"])
     check(cutoff.utcoffset() == dt.timedelta(hours=8) and cutoff.time() == dt.time(), "BJT midnight")
-    check(cfg["identity_spec"]["mask"] == cl.MASK_PIN and cfg["identity_spec"]["schema"] == "CR11" and
-          cfg["identity_spec"]["model"] and cfg["identity_spec"]["hashParams"], "stream identity")
+
     for item in frozen(root/cfg["public"], cfg["public_sha256"]):
         check(item["base_version"] == cfg["base_version"] and item["identity_spec"] == cfg["identity_spec"], "public identity")
         add(db, item, -1, old)
@@ -238,14 +237,19 @@ def build(config, output, n=cl.N, h=cl.H, evaluator=None):
     check(cfg["purpose"] in ("format-test","candidate") and cfg["base_version"] and cfg["previous_version"],"missing provenance")
     dest = output/version
     check(not os.path.lexists(dest),"immutable version exists")
-    bits = (root/cfg["mask"]).read_bytes()
+    mask = (root/cfg["mask"]).resolve(strict=True)
+    mask_pin = cfg["mask_sha256"]
+    identity = cfg["identity_spec"]
+    check(re.fullmatch("[0-9a-f]{64}", mask_pin) and identity["mask"] == mask_pin and
+          identity["schema"] == "CR11" and identity["model"] and identity["hashParams"], "stream identity")
+    bits = mask.read_bytes()
     previous = (root/cfg["previous"]).resolve(strict=True)
     layout = dict(kind="reordered", path=str(previous), sha256=cfg["previous_sha256"])
     with tempfile.TemporaryDirectory(dir=output) as temp:
         work = Path(temp)
         stage = work/"version"
         stage.mkdir()
-        with cl.preflight(layout,bits,n,h) as snap:
+        with cl.preflight(layout,bits,n,h,mask_sha256=mask_pin) as snap:
             # Reconstruct the old order only from the verified, sealed snapshot.
             old = np.full(n,cl.HOT,dtype="<u4")
             offset = 0
@@ -280,16 +284,18 @@ def build(config, output, n=cl.N, h=cl.H, evaluator=None):
         pin = generate(old, slots, target)
         del slots
         del old
-        with cl.preflight(dict(kind="reordered",path=str(target.resolve()),sha256=pin),bits,n,h): pass
+        with cl.preflight(dict(kind="reordered",path=str(target.resolve()),sha256=pin),bits,n,h,mask_sha256=mask_pin): pass
         manifest = {key:cfg[key] for key in ("data_cutoff_bjt","map_version","run_id","base_version",
             "previous_version","previous_sha256","identity_spec","daily_sha256","purpose")}
         if "snapshot" in cfg:
             manifest.update(start_bjt=cfg["start_bjt"], min_row_freq=threshold, min_hot_per_page=1,
                             min_freq=threshold, min_freq_ladder=ladder, evaluation=report,
-                            training_batches=split, holdout_batches=batches-split)
+                            training_batches=split, holdout_batches=batches-split,
+                            streams=cfg["streams"], evaluation_sha256=cfg["evaluation_sha256"],
+                            baseline_sha256=cfg["baseline_sha256"])
         else:
             manifest.update(weights=cfg["weights"], public_sha256=cfg["public_sha256"])
-        manifest.update(algorithm="pack-2-1", delta_batches=batches,delta_frames=frames,stream_schema="CR11",mask_sha256=cl.MASK_PIN,
+        manifest.update(algorithm="pack-2-1", delta_batches=batches,delta_frames=frames,stream_schema="CR11",mask=str(mask), mask_sha256=mask_pin,
                         code_sha=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),map_sha256=pin,
                         map_bytes=target.stat().st_size,n=n,hot=h,cold=n-h)
         with (stage/"manifest.json").open("x") as f:
