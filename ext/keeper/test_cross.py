@@ -161,7 +161,8 @@ class Exchange(unittest.TestCase):
             seen.clear()
             p = port()
             peer = url if mode != "offline" else f"http://127.0.0.1:{port()}"
-            child = self.launch(mode, p, "--timeout", "0.25", "--model-fingerprint", MODEL, "--peer-urls", peer)
+            child = self.launch(mode, p, "--timeout", "0.25", "--stream-timeout", "0.25",
+                                "--model-fingerprint", MODEL, "--peer-urls", peer)
             if mode != "offline":
                 self.assertTrue(seen.wait(3))
             start = time.monotonic()
@@ -189,6 +190,31 @@ class Exchange(unittest.TestCase):
         self.lease("b", "get", 4096, 1)
         until(lambda: self.request(b)[0] == 200)
         self.lease("b", "get", 4096)
+
+    def test_index_during_put(self):
+        host = port()
+        self.launch("host", host)
+        path = f"/kv/{MODEL}/{1:064x}/450000"
+        body = b"A" * (2 << 20)
+        conn = http.client.HTTPConnection("127.0.0.1", host, timeout=5)
+        self.addCleanup(conn.close)
+        conn.putrequest("PUT", path)
+        conn.putheader("Authorization", "Bearer " + self.token)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.putheader("X-KV-Sha256", hashlib.sha256(body).hexdigest())
+        conn.endheaders(body[:1 << 20])
+        root = self.root / "host"
+        until(lambda: any(root.glob(".part-*")))
+        start = time.monotonic()
+        self.assertEqual(self.request(host)[0], 404)  # no half-written entry
+        self.assertEqual(self.request(host, path, data=b"winner")[0], 204)
+        self.assertEqual(self.request(host)[0], 200)
+        print("concurrent index/PUT/index ms", round((time.monotonic() - start) * 1000, 2))
+        conn.send(body[1 << 20:])
+        with conn.getresponse() as response:
+            self.assertEqual(response.status, 204)
+        self.assertEqual(self.request(host, path), (200, b"winner"))
+        self.assertEqual(len(list(root.iterdir())), 1)
 
     def test_lru(self):
         host = port()

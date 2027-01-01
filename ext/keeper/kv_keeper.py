@@ -2,7 +2,7 @@
 import argparse
 import hashlib
 import http.client
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -77,11 +77,14 @@ def receive(pool, key, stream, headers, mirror, rate, expected=None):
                 raise ValueError
             file.flush()
             os.fsync(file.fileno())
-            name = None
-            if mirror:
-                name = pool.root / (path_of(key)[4:].replace("/", "-") + "-" + digest)
-                tmp.replace(name)
-            committed = pool.publish(key, file, size, digest.encode(), name)
+            with pool.lock:
+                if key in pool.items:
+                    return
+                name = None
+                if mirror:
+                    name = pool.root / (path_of(key)[4:].replace("/", "-") + "-" + digest)
+                    tmp.replace(name)
+                committed = pool.publish(key, file, size, digest.encode(), name)
     finally:
         if tmp:
             tmp.unlink(missing_ok=True)
@@ -95,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def setup(self):
-        self.request.settimeout(10)
+        self.request.settimeout(self.server.stream_timeout)
         super().setup()
 
     def reply(self, status, body=b"", digest=None, size=None):
@@ -139,7 +142,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def endpoint(args, pool, auth):
-    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.daemon_threads = True
+    server.stream_timeout = args.stream_timeout
     server.pool, server.auth, server.mirror, server.rate = pool, auth, bool(args.mirror_dir), args.rate
     server.handle_error = lambda *_: None
     return server
@@ -183,6 +188,9 @@ class Sync:
         headers = {"Authorization": self.auth}
         path = u.path.rstrip("/") + path
         try:
+            if key is not None:
+                conn.connect()  # short connect, longer body and mirror fsync wait
+                conn.sock.settimeout(self.args.stream_timeout)
             if upload:
                 file, size, digest = self.pool.snapshot(key)
                 with file:
@@ -225,7 +233,10 @@ class Sync:
                     self.index(key)
                 elif op == "mirror":
                     self.request(self.args.mirror_url, path_of(key), key, upload=True)
-                elif key not in self.pool.items:
+                else:
+                    with self.pool.lock:
+                        if key in self.pool.items:
+                            continue
                     for url in self.args.peer_urls:
                         try:
                             self.request(url, path_of(key), key, self.digests.get(key[0], {}).get(key))
@@ -269,6 +280,7 @@ def main():
     parser.add_argument("--model-fingerprint")
     parser.add_argument("--prefetch", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=3)
+    parser.add_argument("--stream-timeout", type=float, default=30)
     parser.add_argument("--mib-per-second", type=int, default=os.getenv("BASALT_KV_RATE_MIB", "256"))
     args = parser.parse_args()
     args.rate = max(1, args.mib_per_second) << 20
