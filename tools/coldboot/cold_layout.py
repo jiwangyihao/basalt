@@ -64,35 +64,45 @@ def slots(snapshot, offset, count):
     return np.frombuffer(data, "<u4")
 
 
-def preflight(layout, bits, n=N, h=H):
+def scan_map(layout, bits, n, h, emit):
     validate_config(layout)
     check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == MASK_PIN, "Hot50 mask pin")
+    mask = np.frombuffer(bits, np.uint8)
+    seen = np.zeros(n-h, np.bool_)
+    digest = hashlib.sha256()
+    with open(layout["path"], "rb") as f:
+        source = identity(os.fstat(f.fileno()))
+        check(source[2] == n*4, "cold map size")
+
+        for start in range(0, n, MIB):
+            count = min(n-start, MIB)
+            block = np.fromfile(f, "<u4", count)
+            check(len(block) == count, "short cold map")
+            digest.update(block)
+            hot = block == HOT
+            check(np.array_equal(np.packbits(hot, bitorder="little"), mask[start//8:(start+count+7)//8]),
+                  "cold map hot set mismatch")
+            values = block[~hot]
+            check(np.all(values < n-h), "cold slot out of range")
+            seen[values] = True
+            emit(values)
+    check(seen.all(), "cold slots not bijective")
+    check(digest.hexdigest() == layout["sha256"], "cold map digest")
+    check(identity(os.stat(layout["path"])) == source, "cold map changed after preflight")
+    return source
+
+def preflight(layout, bits, n=N, h=H):
+    validate_config(layout)
     if layout["kind"] == "original":
+        check(len(bits) == (n+7)//8 and hashlib.sha256(bits).hexdigest() == MASK_PIN, "Hot50 mask pin")
         return None
     admit(snapshot_bytes(n,h) + n-h, 4096)
     snapshot = os.fdopen(os.memfd_create("verified-cold-slots", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), "w+b", buffering=0)
     try:
-        mask = np.frombuffer(bits, np.uint8)
-        seen = np.zeros(n-h, np.bool_)
-        digest = hashlib.sha256()
-        with open(layout["path"], "rb") as f:
-            source = identity(os.fstat(f.fileno()))
-            check(source[2] == n*4, "cold map size")
-            write_all(snapshot, HEADER.pack(bytes.fromhex(layout["sha256"]), *source))
-            for start in range(0, n, MIB):
-                count = min(n-start, MIB)
-                block = np.fromfile(f, "<u4", count)
-                check(len(block) == count, "short cold map")
-                digest.update(block)
-                hot = block == HOT
-                check(np.array_equal(np.packbits(hot, bitorder="little"), mask[start//8:(start+count+7)//8]),
-                      "cold map hot set mismatch")
-                values = block[~hot]
-                check(np.all(values < n-h), "cold slot out of range")
-                seen[values] = True
-                write_all(snapshot, values)
-        check(seen.all(), "cold slots not bijective")
-        check(digest.hexdigest() == layout["sha256"], "cold map digest")
+        write_all(snapshot, bytes(HEADER.size))
+        source = scan_map(layout, bits, n, h, lambda values: write_all(snapshot, values))
+        snapshot.seek(0)
+        write_all(snapshot, HEADER.pack(bytes.fromhex(layout["sha256"]), *source))
         fcntl.fcntl(snapshot.fileno(), ADD_SEALS, SEALS)
         validate_snapshot(snapshot,layout,n,h)
         return snapshot
@@ -153,23 +163,14 @@ def write_all(dst, data):
         view = view[written:]
 
 
-class Buckets:
-    def __init__(self, stack, root, layout, n, h, snapshot):
+class SlotBuckets:
+    def __init__(self, stack, root, n, h):
         self.count = n-h
         self.width = ((self.count+28*BUCKETS-1)//(28*BUCKETS))*28
         self.files = [stack.enter_context(tempfile.TemporaryFile(dir=root, buffering=MIB))
                       for _ in range(0, self.count, self.width)]
         self.crcs = [0] * len(self.files)
-        self.snapshot = stack.enter_context(snapshot)
-        self.layout, self.n, self.h = layout, n, h
-        validate_snapshot(snapshot, layout, n, h)
         self.written = 0
-
-    def stage(self, rows, plain, directory):
-        dest = slots(self.snapshot, self.written // RECORD.itemsize, len(plain))
-        if directory is not None:
-            directory[plain] = dest
-        self.stage_slots(rows, plain, dest)
 
     def stage_slots(self, rows, plain, dest):
         check(len(plain) == len(dest), "cold destination count")
@@ -216,6 +217,32 @@ class Buckets:
             check(not rows[-1, count%28:].any(), "last page padding")
         f.close()
         return pages
+
+    def finish_serial(self, dst):
+        check(self.written == self.count * RECORD.itemsize, "bucket accounting")
+        digest = hashlib.sha256()
+        for i in range(len(self.files)):
+            pages = self._scatter(i)
+            digest.update(pages)
+            write_all(dst, pages)
+            del pages
+            os.posix_fadvise(dst.fileno(), 0, dst.tell(), os.POSIX_FADV_DONTNEED)
+        return digest.hexdigest()
+
+
+class Buckets(SlotBuckets):
+    def __init__(self, stack, root, layout, n, h, snapshot):
+        super().__init__(stack, root, n, h)
+        self.snapshot = stack.enter_context(snapshot)
+        self.layout, self.n, self.h = layout, n, h
+        validate_snapshot(snapshot, layout, n, h)
+        self.written = 0
+
+    def stage(self, rows, plain, directory):
+        dest = slots(self.snapshot, self.written // RECORD.itemsize, len(plain))
+        if directory is not None:
+            directory[plain] = dest
+        self.stage_slots(rows, plain, dest)
 
     def finish(self, dst, fail):
         validate_snapshot(self.snapshot,self.layout,self.n,self.h)

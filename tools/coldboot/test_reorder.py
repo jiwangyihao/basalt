@@ -121,6 +121,18 @@ class Reorder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"already exists"):run()
         self.assertEqual(target.read_bytes(),reference)
 
+    def test_full_reorder_admission(self):
+        import build_reordered as builder
+        import split
+        self.assertEqual((cl.N, cl.H), (768022850, 349376260))
+        required = (5120 + 896)*cl.MIB + split.WORK
+        self.assertLessEqual(required, 6.2*(1<<30))
+        with patch.object(split, "available", return_value=required):
+            self.assertEqual(builder.admit_build(cl), required)
+        with patch.object(split, "available", return_value=required-1):
+            with self.assertRaisesRegex(MemoryError, f"required={required} bytes"):
+                builder.admit_build(cl)
+
     def test_reordered_source(self):
         import build_reordered as builder
         import json, reuse

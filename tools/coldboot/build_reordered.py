@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -26,17 +27,73 @@ def source_record(c, cold, st):
     return pin, record.get("cold_sha256")
 
 
-def compose(c, source_map, pin, snapshot, bits, count, block):
-    # Both sealed snapshots are bijections indexed by the same compact cold row.
-    layout = dict(kind="reordered", path=str(source_map.resolve(strict=True)), sha256=pin)
-    with c.preflight(layout, bits, c.N, c.H) as old:
-        perm = np.empty(count, dtype="<u4")
-        for start in range(0, count, block):
-            length = min(block, count-start)
-            perm[c.slots(old, start, length)] = c.slots(snapshot, start, length)
-        c.validate_snapshot(old, layout, c.N, c.H)
-    return perm
+def admit_build(c):
+    # Serial scatter: one 457 MiB bucket, 128 MiB file buffers, 92 MiB mask,
+    # bounded NumPy scratch. split.admit adds 256 MiB WORK separately.
+    return admit(896*c.MIB, 5120)
 
+
+def rewind(f):
+    f.flush()
+    os.fsync(f.fileno())
+    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    f.seek(0)
+
+
+def compose(c, root, source_map, pin, layout, bits, count, perm):
+    digest = hashlib.sha256()
+    def emit(values):
+        digest.update(values)
+        c.write_all(perm, values)
+    if pin is None:
+        c.scan_map(layout, bits, c.N, c.H, emit)
+    else:
+        old_layout = dict(kind="reordered", path=str(source_map.resolve(strict=True)), sha256=pin)
+        width = (count+15)//16
+        with ExitStack() as temps:
+            def scratch():
+                return temps.enter_context(tempfile.TemporaryFile(dir=root, buffering=0))
+            old = scratch()
+            original, replay = hashlib.sha256(), hashlib.sha256()
+            def save(values):
+                original.update(values)
+                c.write_all(old, values)
+            old_id = c.scan_map(old_layout, bits, c.N, c.H, save)
+            rewind(old)
+            buckets = [scratch() for _ in range(0, count, width)]
+            hashes = [hashlib.sha256() for _ in buckets]
+            def pair(values):
+                keys = np.fromfile(old, "<u4", len(values))
+                c.check(len(keys) == len(values), "short source slots")
+                replay.update(keys)
+                groups = (keys//width).astype(np.uint8)
+                for i, f in enumerate(buckets):
+                    take = groups == i
+                    pairs = np.column_stack((keys[take], values[take]))
+                    hashes[i].update(pairs)
+                    c.write_all(f, pairs.reshape(-1))
+            c.scan_map(layout, bits, c.N, c.H, pair)
+            c.check(original.digest() == replay.digest() and old.tell() == 4*count, "source slot replay")
+            old.close()
+            c.check(c.identity(os.stat(source_map)) == old_id, "source map changed")
+            for i, f in enumerate(buckets):
+                rewind(f)
+                part = np.full(min(width, count-i*width), c.HOT, dtype="<u4")
+                check_hash = hashlib.sha256()
+                while True:
+                    pairs = np.fromfile(f, "<u4", 2*c.MIB).reshape(-1,2)
+                    if not len(pairs): break
+                    check_hash.update(pairs)
+                    indices = pairs[:,0] - i*width
+                    c.check(np.all(indices < len(part)), "source bucket bounds")
+                    part[indices] = pairs[:,1]
+                c.check(check_hash.digest() == hashes[i].digest() and np.all(part < count), "invalid permutation bucket")
+                emit(part)
+                del part
+                f.close()
+    c.check(perm.tell() == 4*count, "permutation length")
+    rewind(perm)
+    return digest.digest()
 
 def build(c, target, layout, bits_path, cold, *, runtime, block=262144, source_map=None):
     root = target.parent
@@ -49,19 +106,19 @@ def build(c, target, layout, bits_path, cold, *, runtime, block=262144, source_m
     c.check(layout["kind"] == "reordered", "reordered configuration required")
     c.check(bits_path.stat().st_size == (n+7)//8, "mask size")
     fs = os.statvfs(root)
-    c.check(fs.f_bavail*fs.f_frsize >= max(size, c.disk_bytes(count)) + (128<<20), "bucket disk headroom")
+    c.check(fs.f_bavail*fs.f_frsize >= max(size, c.disk_bytes(count)) + 4*count + (128<<20), "bucket disk headroom")
     with ExitStack() as stack, cold.open("rb") as src:
         before = os.fstat(src.fileno())
         c.check(before.st_size == size, "source cold size")
         pin, expected = source_record(c, cold, before)
         c.check((source_map is None) == (pin is None), "--source-map required only for reordered sources")
-        # Two snapshots plus one uint32 permutation during composition.
-        snap = c.snapshot_bytes(n,h)
-        admit(max(c.EXTRA+snap, 3*snap if pin else 0), 5120)
+        admit_build(c)
         bits = bits_path.read_bytes()
-        snapshot = stack.enter_context(c.preflight(layout, bits, n, h))
-        perm = compose(c, source_map, pin, snapshot, bits, count, block) if pin else None
-        buckets = c.Buckets(stack, root, layout, n, h, snapshot)
+        perm = stack.enter_context(tempfile.TemporaryFile(dir=root, buffering=0))
+        expected_perm = compose(c, root, source_map, pin, layout, bits, count, perm)
+        del bits
+        replay = hashlib.sha256()
+        buckets = c.SlotBuckets(stack, root, n, h)
         source_hash = hashlib.sha256()
         step = max(1, block//28)*28
         for start in range(0, count, step):
@@ -72,17 +129,18 @@ def build(c, target, layout, bits_path, cold, *, runtime, block=262144, source_m
             source_hash.update(batch)
             rows = batch.reshape(-1,4096)[:,:4032].reshape(-1,144)[:length]
             plain = np.arange(length)
-            if perm is None:
-                buckets.stage(rows, plain, None)
-            else:
-                buckets.stage_slots(rows, plain, perm[start:start+length])
+            dest = np.fromfile(perm, "<u4", length)
+            c.check(len(dest) == length and np.all(dest < count), "invalid permutation")
+            replay.update(dest)
+            buckets.stage_slots(rows, plain, dest)
             del batch, rows
-        del perm
+        c.check(replay.digest() == expected_perm, "permutation digest")
+        perm.close()
         source_sha = source_hash.hexdigest()
         c.check(src.tell() == size and c.identity(before) == c.identity(os.fstat(src.fileno())), "source changed")
         c.check(expected is None or expected == source_sha, "source cold digest mismatch")
         with c.atomic_output(target, size) as dst:
-            digest = buckets.finish(dst, lambda _: None)
+            digest = buckets.finish_serial(dst)
             os.fchmod(dst.fileno(), 0o400)
             st = os.fstat(dst.fileno())
             body = dict(source_cold_sha256=source_sha, source_identity=list(c.identity(before)),
