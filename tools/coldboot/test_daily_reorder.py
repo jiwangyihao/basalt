@@ -67,6 +67,45 @@ class Daily(unittest.TestCase):
         self.assertEqual(list(out[[0,2,6,5]]),[2,0,5,4])
         for v in ("v1","v2"): (self.root/v).chmod(0o700)
 
+    def test_threshold_backoff(self):
+        freq = np.arange(56, dtype=np.uint64)
+        for winner in (2, 3, 5, None):
+            seen = []
+            def assess(slots, threshold):
+                seen.append(threshold)
+                np.testing.assert_array_equal(slots, d.permutation(freq, threshold))
+                return dict(passed=threshold == winner, production_base=[1,1,100],
+                            production_trial=[1,1,99])
+            if winner is None:
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    d.select(freq, [2,3,5], assess)
+            else:
+                self.assertEqual(d.select(freq, [2,3,5], assess)[0], winner)
+            self.assertEqual(seen, [x for x in (2,3,5) if not winner or x<=winner])
+
+    def test_gain_and_ladder(self):
+        freq = np.arange(56, dtype=np.uint64)
+        for ladder in ([], [2,2], [3,2], [True], [1], [2.5]):
+            with self.assertRaisesRegex(ValueError, "ladder"): d.select(freq, ladder, None)
+        def score(slots, threshold):
+            return dict(passed=True, production_base=[2,3,10], production_trial=[1,1,12-threshold])
+        self.assertEqual(d.select(freq, [2,4], score)[0],4)
+        with self.assertRaisesRegex(ValueError,"gain"): d.select(freq,[2],score)
+
+    def test_holdout_excludes_duplicates(self):
+        import struct
+        raw = b""
+        for row in (0,1,1,2,0):
+            raw += struct.pack("<12I",1,1,1,1,0x43523131,2,0,0,0,1,1,2**31+row)
+        path = self.root/"snapshot"
+        path.write_bytes(raw)
+        split, held, windows = d.holdout(path)
+        self.assertEqual(split,4)
+        self.assertEqual(windows[0].tolist(),[0])
+        freq = np.zeros(len(self.old)-1, np.uint64)
+        d.ingest(path,dict(daily_sha256=hashlib.sha256(raw).hexdigest()),self.old,freq,split,held)
+        self.assertEqual(list(freq[:4]),[0,1,2,0])
+
     def test_cr11(self):
         import struct
         def load(words):
@@ -129,7 +168,7 @@ class Host(unittest.TestCase):
                 def export(path, start, end):
                     path.write_bytes(body)
                     return hashlib.sha256(body).hexdigest()
-                with patch.object(host, "export", export), patch.object(d,"build",return_value={}), patch.object(
+                with patch.object(host, "export", export), patch.object(d,"build",return_value={"evaluation":{"passed":False}}), patch.object(
                         host, "evaluate", return_value={"passed":False}):
                     if body:
                         with self.assertRaisesRegex(ValueError, "budget"): host.run(cfg,root)

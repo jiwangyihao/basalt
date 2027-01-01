@@ -81,7 +81,56 @@ def load(db, root, cfg, old):
     return batches, frames
 
 
-def ingest(path, cfg, old, freq):
+def holdout(path):
+    """Index the last fifth of ordered batches, without storing row IDs on disk."""
+    import struct
+    offsets = []
+    held = set()
+    windows = []
+    last = None
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        while f.tell() < size:
+            offsets.append(f.tell())
+            _, nf, _, words = struct.unpack("<4I", f.read(16))
+            length = 28*nf + 4*words
+            check(0 < nf <= 1024 and length <= 1 << 20, "batch bounds")
+            f.seek(length, 1)
+        split = len(offsets)*4//5
+        check(0 < split < len(offsets), "not enough batches for holdout")
+        for offset in offsets[split:]:
+            f.seek(offset)
+            stream, nf, _, _ = struct.unpack("<4I", f.read(16))
+            for _ in range(nf):
+                _, _, _, domain, pos, n, w = struct.unpack("<7I", f.read(28))
+                check(0 < n <= 256 and w <= n*48, "holdout bounds")
+                payload = f.read(4*w)
+                held.add(hashlib.sha256(payload).digest())
+                if last != (stream, domain, pos) or length+n > 65536:
+                    windows.append([])
+                    length = 0
+                windows[-1].append(payload)
+                length += n
+                last = stream, domain, pos+n
+    ids = [np.unique(np.frombuffer(b"".join(parts), "<u4") & 0x7fffffff) for parts in windows]
+    return split, held, [v for v in ids if len(v)]
+
+
+def select(freq, ladder, assess):
+    check(isinstance(ladder, list) and ladder and all(type(x) is int and x >= 2 for x in ladder)
+          and ladder == sorted(set(ladder)), "invalid min_freq ladder")
+    for threshold in ladder:
+        slots = permutation(freq, threshold)
+        report = assess(slots, threshold) if assess else None
+        if report is None and assess is None:
+            return threshold, slots, report
+        if report["passed"] and report["production_trial"][2] < report["production_base"][2]:
+            return threshold, slots, report
+        del slots
+    raise ValueError("domain budget exceeded or no production gain")
+
+
+def ingest(path, cfg, old, freq, split=None, held=None):
     """Read ordered, integer-only CR11 batches. Never materialize an edge graph."""
     import struct
     digest = hashlib.sha256()
@@ -119,6 +168,8 @@ def ingest(path, cfg, old, freq):
                 check(rows.max() < len(old), "row bounds")
                 slots = old[rows]
                 check(not np.any(slots == cl.HOT), "hot row")
+                if split is not None and (batches >= split or hashlib.sha256(v).digest() in held):
+                    continue
                 if before+n <= 4096:
                     # Pack group index above the slot to count each co-visit once.
                     codes = (np.cumsum(v >> 31, dtype=np.uint64) << 32) | slots
@@ -131,13 +182,13 @@ def ingest(path, cfg, old, freq):
     return batches, frames
 
 
-def permutation(freq):
+def permutation(freq, min_freq=2):
     """Map old cold slots to new slots. Only selected full pages may split."""
     check(freq.ndim == 1 and freq.dtype.kind == "u", "invalid frequencies")
     end = len(freq) // 28 * 28
-    chosen = (freq[:end].reshape(-1, 28).max(axis=1) >= 2)
+    chosen = (freq[:end].reshape(-1, 28).max(axis=1) >= min_freq)
     result = np.arange(len(freq), dtype="<u4")
-    hot = np.flatnonzero(freq[:end] >= 2).astype(np.uint32)
+    hot = np.flatnonzero(freq[:end] >= min_freq).astype(np.uint32)
     check(len(hot) > 0, "no eligible rows")
     # Stable descending counts; the input already has ascending previous slots.
     hot = hot[np.argsort(~freq[hot], kind="stable")]
@@ -148,7 +199,7 @@ def permutation(freq):
         take = np.repeat(chosen[first:first+65536], 28)
         start = first * 28
         block = result[start:start+len(take)]
-        rest = take & (freq[start:start+len(take)] < 2)
+        rest = take & (freq[start:start+len(take)] < min_freq)
         count = int(rest.sum())
         block[rest] = np.arange(fill, fill+count, dtype=np.uint32)
         fill += count
@@ -159,8 +210,7 @@ def permutation(freq):
     return result
 
 
-def generate(old, freq, target):
-    slots = permutation(freq)
+def generate(old, slots, target):
     digest = hashlib.sha256()
     with target.open("xb") as f:
         for i in range(0, len(old), 1 << 20):
@@ -180,7 +230,7 @@ def syncdir(path):
     finally: os.close(fd)
 
 
-def build(config, output, n=cl.N, h=cl.H):
+def build(config, output, n=cl.N, h=cl.H, evaluator=None):
     cfg = json.loads(config.read_bytes(),object_pairs_hook=unique)
     root = config.parent
     version = cfg["map_version"]
@@ -208,8 +258,13 @@ def build(config, output, n=cl.N, h=cl.H):
             check(offset==n-h,"old layout length")
         target = stage/"map.bin"
         freq = np.zeros(n-h, dtype=np.uint64)
+        assess = None
         if "snapshot" in cfg:
-            batches, frames = ingest(root/cfg["snapshot"], cfg, old, freq)
+            check(evaluator is not None, "missing budget evaluator")
+            raw = root/cfg["snapshot"]
+            split, held, windows = holdout(raw)
+            batches, frames = ingest(raw, cfg, old, freq, split, held)
+            assess = evaluator(old, windows)
         else:
             db = sqlite3.connect(work/"freq.sqlite")
             try:
@@ -219,14 +274,19 @@ def build(config, output, n=cl.N, h=cl.H):
                     freq[old[row]] = count
             finally:
                 db.close()
-        pin = generate(old, freq, target)
-        del freq
+        ladder = cfg.get("min_freq_ladder", [2, 3, 5]) if assess else [2]
+        threshold, slots, report = select(freq, ladder, assess)
+        del freq, assess
+        pin = generate(old, slots, target)
+        del slots
         del old
         with cl.preflight(dict(kind="reordered",path=str(target.resolve()),sha256=pin),bits,n,h): pass
         manifest = {key:cfg[key] for key in ("data_cutoff_bjt","map_version","run_id","base_version",
             "previous_version","previous_sha256","identity_spec","daily_sha256","purpose")}
         if "snapshot" in cfg:
-            manifest.update(start_bjt=cfg["start_bjt"], min_row_freq=2, min_hot_per_page=1)
+            manifest.update(start_bjt=cfg["start_bjt"], min_row_freq=threshold, min_hot_per_page=1,
+                            min_freq=threshold, min_freq_ladder=ladder, evaluation=report,
+                            training_batches=split, holdout_batches=batches-split)
         else:
             manifest.update(weights=cfg["weights"], public_sha256=cfg["public_sha256"])
         manifest.update(algorithm="pack-2-1", delta_batches=batches,delta_frames=frames,stream_schema="CR11",mask_sha256=cl.MASK_PIN,

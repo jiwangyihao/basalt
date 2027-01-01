@@ -56,11 +56,13 @@ ROLLBACK;"""
     return digest.hexdigest()
 
 
-def metrics(mapping, windows):
+def metrics(mapping, windows, perm=None, production=False):
     result = np.zeros((4, 3), np.int64)
     for i, ids in enumerate(windows):
         slots = mapping[ids]
         check(np.all(slots < daily.cl.N-daily.cl.H), "invalid evaluation rows")
+        if perm is not None:
+            slots = perm[slots]
         pages = np.unique(slots // 28).astype(np.int64)
         cuts = np.flatnonzero(np.diff(pages) > 33) + 1
         starts, ends = np.r_[0, cuts], np.r_[cuts, len(pages)]
@@ -72,20 +74,33 @@ def metrics(mapping, windows):
                 total -= pages[c]-pages[c-1]-1
                 reads += 1
                 a = c
-        result[i//4] += (len(pages), reads, total*4096)
-    return result
+        result[0 if production else i//4] += (len(pages), reads, total*4096)
+    return result[0] if production else result
 
 
-def evaluate(cfg, target):
+def evaluate(cfg, old, production):
     raw = Path(cfg["evaluation"]).read_bytes()
     check(hashlib.sha256(raw).hexdigest() == cfg["evaluation_sha256"], "evaluation digest")
     x = np.frombuffer(raw, "<u4")
     cuts = np.flatnonzero(x == daily.cl.HOT)
     check(len(cuts) == 16 and cuts[0] == 0, "evaluation windows")
-    windows = [x[a+1:b] & 0x7fffffff for a,b in zip(cuts, [*cuts[1:],len(x)])]
+    windows = [x[a+1:b] & 0x7fffffff for a, b in zip(cuts, [*cuts[1:], len(x)])]
+    check(production, "empty production holdout")
     base = metrics(np.memmap(cfg["baseline"], "<u4", "r"), windows)
-    trial = metrics(np.memmap(target, "<u4", "r"), windows)
-    return dict(baseline=base.tolist(), trial=trial.tolist(), passed=bool(np.all(trial*100 <= base*102)))
+    before = metrics(old, production, production=True)
+    check(np.all(base > 0) and before[2] > 0, "empty baseline")
+
+    def assess(slots, threshold):
+        trial = metrics(old, windows, slots)
+        after = metrics(old, production, slots, production=True)
+        report = dict(min_freq=threshold, baseline=base.tolist(), trial=trial.tolist(),
+                      domains=["Python", "zhPDF", "Torch", "NumPy"],
+                      metrics=["pages", "reads", "bytes"], production_base=before.tolist(),
+                      production_trial=after.tolist(), production_windows=len(production),
+                      passed=bool(np.all(trial*100 <= base*102)))
+        print(json.dumps(report), flush=True)
+        return report
+    return assess
 
 
 def resolve(root, version="latest"):
@@ -147,18 +162,17 @@ def run(cfg, root, trial=False):
                    start_bjt=start.isoformat(), purpose="format-test" if trial else "candidate",
                    run_id=str(uuid.uuid5(uuid.NAMESPACE_OID,pin+digest)), daily_sha256=digest,
                    identity_spec=cfg["identity_spec"], base_version=cfg["baseline_version"])
+        job["min_freq_ladder"] = cfg.get("min_freq_ladder", [2, 3, 5])
         config = stage/"config.json"
         config.write_text(json.dumps(job))
-        m = daily.build(config,stage)
         folder = stage/name
         if previous != cfg["baseline"]:
             with open(cfg["baseline"],"rb") as f:
                 check(hashlib.file_digest(f,"sha256").hexdigest()==cfg["baseline_sha256"],"baseline pin")
-        report = evaluate(cfg,folder/"map.bin")
-        print(json.dumps(report),flush=True)
-        if not report["passed"]:
-            check(trial and root.name == "drill" and m["purpose"] == "format-test",
-                  "domain budget exceeded")
+        m = daily.build(config, stage, evaluator=lambda old, windows: evaluate(cfg, old, windows))
+        report = m["evaluation"]
+        check(report["passed"] and report["production_trial"][2] < report["production_base"][2],
+              "domain budget exceeded or no production gain")
         dest = layouts/name
         if dest.exists():
             check((dest/"manifest.json").read_bytes()==(folder/"manifest.json").read_bytes(), "version collision")
@@ -169,7 +183,7 @@ def run(cfg, root, trial=False):
             daily.syncdir(layouts)
         promote(root,dest)
         prune(root,cfg.get("keep",7))
-        return dict(status="drill" if trial else "published", budget_passed=report["passed"],version=name,sha256=m["map_sha256"],
+        return dict(status="drill" if trial else "published", budget_passed=report["passed"],min_freq=m["min_freq"],version=name,sha256=m["map_sha256"],
                     frames=m["delta_frames"],batches=m["delta_batches"],read_only=True)
 
 
