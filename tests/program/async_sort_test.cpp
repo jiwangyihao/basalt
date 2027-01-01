@@ -43,6 +43,7 @@ int main() {
         const auto start = Clock::now();
         auto last = start, requested = start;
         double gap = 0;
+        double max_short_ms = 0;
         auto pump = [&] {
             assert(std::this_thread::get_id() == owner);
             std::this_thread::sleep_for(10ms);
@@ -75,10 +76,17 @@ int main() {
                 auto parked = std::move(task);
                 ++yields;
                 pump();  // short slot runs while the same read continues
+                const double short_ms = std::chrono::duration<double, std::milli>(Clock::now() - requested).count();
+                max_short_ms = std::max(max_short_ms, short_ms);
+                if (yields >= 3) {
+                    assert(short_ms < 100);
+                    assert(parked->task.wait_for(0ms) == std::future_status::timeout);
+                }
                 task = std::move(parked);
             }
             assert(progress && progress <= win.reads);
             if (mode == 2) assert(yields == 11 && win.reads == bytes / 4096 && win.valid);
+            if (mode == 2) std::printf("max_short_ms=%.3f late_short_before_ready=9\n", max_short_ms);
         }
         const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
         double rate = (slots[0] + slots[1]) / seconds;

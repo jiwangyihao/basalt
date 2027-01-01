@@ -282,7 +282,6 @@ Flow Request::parse() {
             } else {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 sort_job = std::move(it->second.sort_job);
-                protect_first_chunk = bool(sort_job);
                 std::vector<int64_t> more;
                 ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
                 // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held

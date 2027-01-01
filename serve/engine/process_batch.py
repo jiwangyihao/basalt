@@ -9,7 +9,7 @@ from serve.api.logprobs import parse_line as logprob_line, token as logprob_toke
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ple_generation, ProgressPump, _NO_LINE, _attach_wake, _WAKE
 from .request_trace import trace_keys
-from .process_slots import schedule_event
+from .process_slots import oldest_wait_ms, schedule_event
 from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
 
@@ -378,7 +378,7 @@ class EngineBatch:
                                     slot = self.pick_slot(cur_meets, size(), session, pin_session, turns,
                                                           self.slot_hint(stamps))
                                     if slot is None and not noted_full and all(self.slot_busy):
-                                        schedule_event("refused_slot_full")
+                                        schedule_event("refused_slot_full", oldest=oldest_wait_ms(self.wait_lens))
                                         noted_full = True
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
@@ -484,7 +484,6 @@ class EngineBatch:
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
                         asked = False
-                        protect = self._can_park() and (yielded_read is not None or getattr(self._tl, "aged_read", False))
 
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked, passing
@@ -492,8 +491,6 @@ class EngineBatch:
                             progress = self.progress
                             if progress:
                                 self._prefix_read(held, progress[0])
-                            if protect and self._tl.committed <= (self._tl.state or {}).get("cache", 0):
-                                return
                             if (not asked and not cancel.is_set() and can_yield() and not self._ends_soon(reading) and
                                     (passing := self._shorter_waiting(self._unread(reading), pass_room()))):
                                 self._send(f"BYIELD {slot}")
@@ -509,7 +506,9 @@ class EngineBatch:
                                 ask_yield()
                                 yield None
                         if self._ctl_result and self._ctl_result[0] == "wait":
-                            schedule_event("refused_kv_room")
+                            with self.slot_cv:
+                                oldest = oldest_wait_ms(self.wait_lens)
+                            schedule_event("refused_kv_room", oldest=oldest)
                             self._prefix_release(held)
                             # no KV room for it now: the slot goes back and the request asks again once a slot ends
                             self._reset_read()
@@ -560,7 +559,9 @@ class EngineBatch:
                             out.append(t)
                             yield t
                         if yielded_here:
-                            schedule_event("yielded_short")
+                            with self.slot_cv:
+                                oldest = oldest_wait_ms(self.wait_lens)
+                            schedule_event("yielded_short", oldest=oldest)
                             continue                            # gave way: retry after the shorter request
                         if not cont and self._yielded is not None and self._yielded[0] == slot:
                             self._yielded = None                # gave way, then cancelled: not the next admission's

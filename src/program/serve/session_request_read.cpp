@@ -436,7 +436,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::PrefillRequest pr;
         pr.sampled_until = &sampled_until_;
         pr.engram_cost = &engram_cost;
-        if (reading_slot >= 0 && runtime_.o.prompt_cache > 0 && !(protect_first_chunk && at == read_from)) {
+        if (reading_slot >= 0 && runtime_.o.prompt_cache > 0) {
             pr.yield_pending = [this, want = "BYIELD " + std::to_string(reading_slot)] {
                 std::unique_lock<std::mutex> lk(runtime_.in_mu, std::try_to_lock);
                 return lk && std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want) != runtime_.in_lines.end();
@@ -606,7 +606,9 @@ Flow SessionRequest::read_to(int64_t to) {
                 });
                 if (pump_failed || !rt_.drain_split_pipeline()) return Flow::error;
                 if (read_stop()) { cancelled = true; return Flow::quit; }
-                if (pr.yield_pending && pr.yield_pending() && yield_admission()) return Flow::quit;
+                // While I/O is pending, park immediately. A ready page earns one GPU chunk;
+                // leave BYIELD queued for the normal post-commit boundary below.
+                if (!sorted_window_ && pr.yield_pending && pr.yield_pending() && yield_admission()) return Flow::quit;
                 pr.stop = read_stop;
             }
             const auto start = Clock::now();

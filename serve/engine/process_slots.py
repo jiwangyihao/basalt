@@ -17,16 +17,15 @@ from serve.engine.process_control import _WAKE
 # that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
-AGE_SECONDS = 30.0
+
+def oldest_wait_ms(pool):
+    now = time.monotonic()
+    return 1000 * (now - min((e[4] for e in pool if len(e) > 4), default=now))
 
 
-def control_first(pool, now):
-    # Stable FIFO among aged contenders; otherwise shortest remaining read.
-    return min(pool, key=lambda e: (0, e[4]) if len(e) > 4 and now - e[4] >= AGE_SECONDS else (1, e[0]))
-
-
-def schedule_event(reason, count=1, wait_ms=0):
-    print(f"[schedule] {reason}={count} wait_ms={wait_ms:.3f}", file=sys.stderr, flush=True)
+def schedule_event(reason, count=1, wait_ms=0, *, oldest=0):
+    print(f"[schedule] {reason}={count} wait_ms={wait_ms:.3f} oldest_wait_ms={oldest:.3f}",
+          file=sys.stderr, flush=True)
 
 
 class EngineSlots:
@@ -352,7 +351,7 @@ class EngineSlots:
                 if all(self.slot_busy):
                     parked = [e for e in pool if e[1]]
                     if parked: pool = parked
-                first = control_first(pool, time.monotonic())
+                first = min(pool, key=lambda e: e[0])
                 return first is entry
             return not shorter() and (entry[1] or not self._behind_read(entry[0]))
         with self.slot_cv:
@@ -397,7 +396,7 @@ class EngineSlots:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
                 if acquired:
-                    self._tl.aged_read = time.monotonic() - entry[4] >= AGE_SECONDS
+                    oldest = oldest_wait_ms(self.wait_lens)
                     overtaken = sum(len(e) > 4 and e[4] < entry[4] and (e[1] or not all(self.slot_busy))
                                     for e in self.wait_lens)
                 self.wait_lens[:] = [e for e in self.wait_lens if e is not entry]
@@ -407,9 +406,9 @@ class EngineSlots:
                     self.ctl_epoch += 1
                     self.slot_cv.notify_all()
         if overtaken:
-            schedule_event("runnable_overtaken", overtaken)
-        if lock_wait >= .001:
-            schedule_event("waiting_ctl", wait_ms=lock_wait * 1000)
+            schedule_event("runnable_overtaken", overtaken, oldest=oldest)
+        if acquired and lock_wait >= .001:
+            schedule_event("waiting_ctl", wait_ms=lock_wait * 1000, oldest=oldest)
         return True
 
     def _release_control(self):

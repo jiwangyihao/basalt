@@ -24,6 +24,7 @@ prefill_gate = threading.Event()
 if "--prefill-gate" not in args:
     prefill_gate.set()
 prefill_result = "ok"
+sort_end = {}
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
@@ -243,7 +244,23 @@ while True:
                 continue
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
+        if prefix and len(ids) > 65536 and "SORTWAIT" in bytes(int(x) & 255 for x in ids[:200]).decode(errors="ignore"):
+            end = sort_end.setdefault(f[-1], time.monotonic() + 3)
+            log.write(f"SORT {end}\n"); log.flush()
+            while time.monotonic() < end and not stop.is_set():
+                try:
+                    command = lines.get(timeout=.01)
+                except queue.Empty:
+                    continue
+                if command == f"BYIELD {slot}":
+                    given = (slot, reused)
+                    break
+                lines.put(command)
+            if not given:
+                log.write("SORT_READY\n"); log.flush()
         for q in range(CH * (reused // CH + 1) if s0 or prefix else CH, len(ids) - 1, CH):
+            if given:
+                break
             if prefix and stop.is_set():
                 break
             time.sleep(STEP / 2)
