@@ -41,6 +41,7 @@ static void sparse_reads(){
     assert(!w.cancelled && w.pages==count && w.reads==count && w.bytes==count*4096ull);
     assert(w.data==expected);
     assert(!w.fill(fd,size,0,1024,32,[]{return true;}) && w.cancelled && !w.bytes && !w.reads);
+    assert(!w.io_us && !w.merged_reads);
     fclose(f);
     puts("PASS 61242015744 B sparse file, 8192 pages, 33554432 B, 100 KiB spacing, exact rows");
 }
@@ -98,6 +99,7 @@ int main(){
     assert(!Coalesced::busy);r.close();
     initial=beats();
     {Coalesced w;assert(w.acquire());w.slots={0,27,28,28,29,28*100};assert(w.fill(c,cold.size(),0,1024,4));assert(w.pages==3&&w.reads==2&&w.slots.size()==5);
+     assert(w.merged_reads==1 && w.io_us>0);
      assert(beats()-initial==2);initial=beats();
      assert(!w.fill(c,4096,0,1024,4)&&!w.lookup(0));assert(!w.fill(c,cold.size(),128,3,4));
      assert(beats()==initial); w.slots.clear(); assert(w.fill(c,cold.size(),0,1024,1)); assert(beats()==initial);

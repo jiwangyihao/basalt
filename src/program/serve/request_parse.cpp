@@ -10,6 +10,9 @@
 namespace basalt::program::serve {
 
 Flow Request::parse() {
+    trace_start = Clock::now();
+    req_id.clear();
+    queued_us = -1;
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
@@ -85,6 +88,24 @@ Flow Request::parse() {
             const size_t eq = tok.find('=');
             if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
             const std::string key = tok.substr(0, eq);
+            if (key == "req_id") {
+                const auto value = tok.substr(eq + 1);
+                if (!req_id.empty() || value.size() != 16 || value.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                    std::puts("ERR invalid req_id"); return Flow::next;
+                }
+                req_id = value;
+                continue;
+            }
+            if (key == "queued_us") {
+                const auto end = tok.data() + tok.size();
+                int64_t us = 0;
+                const auto parsed = std::from_chars(tok.data() + eq + 1, end, us);
+                if (queued_us >= 0 || parsed.ec != std::errc{} || parsed.ptr != end || us < 0) {
+                    std::puts("ERR invalid queued_us"); return Flow::next;
+                }
+                queued_us = us;
+                continue;
+            }
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "evidence_retry" && evidence::enabled()) {
                 const auto end = tok.data() + tok.size();

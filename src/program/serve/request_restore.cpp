@@ -194,6 +194,7 @@ Flow Request::restore() {
         }
         own_partial_from0 = slot.partial_from0;
         own_partial_chunk = slot.partial_chunk;
+        if (slot.partial) partial_keeper_last = slot.partial_keeper_last;
     };
     if (in_slot) {
         slot_draft_out();
@@ -459,6 +460,8 @@ Flow Request::restore() {
         resumed_partial = true;
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
+    } else {
+        partial_keeper_last = -1;
     }
     // Reject the entire image before parking/overwriting the outgoing
     // state. Invalid entries can safely fall back to its existing prefix.
@@ -518,6 +521,9 @@ Flow Request::restore() {
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
+                const auto& parked = runtime_.bs[(size_t) slot_source];
+                if (parked.partial_prompt == ids32 && parked.partial_imgs == runtime_.req_imgs)
+                    partial_keeper_last = parked.partial_keeper_last;
                 runtime_.checks = share_chain(runtime_.bs[(size_t) slot_source].checks);
                 runtime_.bs[(size_t) slot_source].end_partial();
             }

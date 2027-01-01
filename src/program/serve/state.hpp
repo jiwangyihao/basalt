@@ -530,6 +530,7 @@ public:
     void prompt_command(const std::string& line);
     std::vector<std::pair<uint64_t, uint64_t>> freed_partial_owners_{};   ///< guarded by gent_mu: {freed_handle, replacement}
     std::atomic<bool> stop_req{};
+    std::atomic<uint64_t> batch_stop_epoch{};
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
@@ -583,6 +584,7 @@ public:
         // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
         bool partial = false, partial_from0 = false;
         int64_t partial_chunk = 0;
+        int64_t partial_keeper_last = -1;
         // A resumable partition belongs to the exact prompt, including the image rows behind its pad tokens.
         std::vector<int32_t> partial_prompt;
         std::vector<ImgKey> partial_imgs;
@@ -591,6 +593,7 @@ public:
         void end_partial() {
             partial = partial_from0 = false;
             partial_chunk = 0;
+            partial_keeper_last = -1;
             partial_prompt.clear();
             partial_imgs.clear();
             partial_owner = 0;
@@ -622,6 +625,10 @@ public:
         // the decode time, drafts and expert lookups of its first window
         std::string sum_prompt;
         double sum_ms = 0;
+        std::string req_id;
+        basalt::model::EngramCost engram_cost{};
+        double queue_ms = -1, admit_ms = -1, prompt_ms = 0;
+        Clock::time_point trace_start{};
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
         // rows, and the position of the turn checkpoint in that read (-1: none)

@@ -93,7 +93,21 @@ void prompt_windows() {
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
 
+    using basalt::program::serve::admission_stop;
+    commands = {"BSTOP 12", "BSTOP 1", "BGEN 1 7 @2", "BSTOP 1"};
+    check(admission_stop(commands, 1) && commands.front() == "BSTOP 12" && commands.size() == 3,
+          "cancel only the exact admitting slot");
+    check(!admission_stop(commands, 1), "do not steal a subsequent admission stop");
+    start = TestClock::now();
+    TestClock::time += 1000ms;
+    int turns = 0;
+    check(prompt_decode_windows(start, ready, [&] { ++turns; TestClock::time += 100ms; return true; }) && turns == 10,
+          "a one-second prompt block allows one second of ready decode");
+    check(prompt_decode_windows(start, ready, next) && windows == 37, "decode cannot starve the next prompt block");
     using basalt::program::serve::plan_prompt_grid;
+    check(plan_prompt_grid(0, 450000, true, true, 4096, 8192, 99999).end == 4096 &&
+          plan_prompt_grid(0, 450000, true, false, 4096, 8192, 99999).end == 8192,
+          "preserve active and alone prompt throughput grids");
     using basalt::program::serve::PromptGridSlice;
     constexpr int kInf = 1 << 30;
     {

@@ -130,6 +130,8 @@ int SessionRuntime::init_after_input() {
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
+    if (o.batch > 1 && o.prompt_cache > 0 && sessions_[0]->prefill_window_rows() > 0 && sessions_[0]->prefill_alone_rows() > 0)
+        std::puts("INFO batch_yield=1");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);

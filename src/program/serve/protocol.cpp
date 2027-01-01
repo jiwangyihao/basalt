@@ -502,6 +502,7 @@ int Runtime::init_protocol() {
             }
             std::lock_guard<std::mutex> lk(in_mu);
             in_lines.push_back(l);
+            if (l.rfind("BSTOP ", 0) == 0) batch_stop_epoch.fetch_add(1, std::memory_order_release);
             in_cv.notify_one();
         }
         stdin_lost.store(true);

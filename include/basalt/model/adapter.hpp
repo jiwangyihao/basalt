@@ -190,11 +190,19 @@ struct PrefillImageSpan {
     }
 };
 
+/// Per admission, updated on the owner thread. IO sums concurrent reads; exposed is host wait.
+struct EngramCost {
+    double io_us = 0, exposed_us = 0;
+    uint64_t dedup_hits = 0, prefetch_hits = 0, coalesced_reads = 0;
+};
+
 /// Counts are relative to the current text or image span. Callbacks live only for that call.
 struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
     std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
     std::function<bool()> stop;          ///< true ends the read at a chunk's end
+    EngramCost* engram_cost = nullptr;
+    std::function<bool()> yield_pending;  ///< observe without consuming the scheduler command
     uint64_t* sampled_until = nullptr;  ///< request-local high watermark of committed logical positions
 };
 

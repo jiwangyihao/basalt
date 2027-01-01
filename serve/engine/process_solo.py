@@ -14,6 +14,7 @@ from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
+from serve.engine.request_trace import trace_keys
 
 _BURST_MAX = 64
 
@@ -117,11 +118,11 @@ class EngineSolo:
         if text is not None:
             body = text.text
             clip = " clip=1" if text.clip else ""
-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}{clip} "
                        f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
         else:
-            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)} {embeddings}" if embeddings else \
+                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{trace_keys(cancel)}"
             cached = getattr(ids, "geni_str", None)
             id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
             payload = f"{head} {id_text}\n"

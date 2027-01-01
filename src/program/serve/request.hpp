@@ -2,7 +2,7 @@
 #pragma once
 
 #include "prefix_anchor.hpp"
-#include "basalt/core/kv_progress.hpp"
+#include "keeper_admission.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -51,6 +51,10 @@ protected:
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     int64_t req_gprompt{};
+    std::string req_id;
+    basalt::model::EngramCost engram_cost{};
+    int64_t queued_us = -1;
+    Clock::time_point trace_start{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
@@ -86,6 +90,7 @@ protected:
     bool bad{};
     std::vector<int32_t> ids32{};
     basalt::core::KvProgress kv_progress{};
+    int64_t partial_keeper_last = -1;
     Clock::time_point r0{};
     uint64_t want_adapter{};
     int slot_b{};

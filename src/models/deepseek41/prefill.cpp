@@ -220,8 +220,11 @@ public:
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }
-    void cancel_ahead() override {
-        finish_reads(ahead_);
+    void cancel_ahead() override { discard(nullptr); }
+
+    void discard(model::EngramCost* cost) {
+        withdraw(ahead_);
+        finish_reads(ahead_, cost);
         ahead_ = EngramReads{};
     }
 
@@ -462,6 +465,7 @@ public:
             return false;
         }
         for (int off = 0; off < n; off += cap_) {
+            if (callbacks.stop && callbacks.stop()) { discard(callbacks.engram_cost); break; }
             const int T = std::min(cap_, n - off);
             err_.clear();
             const int rem = n - off - T;
@@ -482,16 +486,18 @@ public:
                 PrefillImpl* owner;
                 ~DrainOnFailure() { if (owner) owner->sync_streams(); }
             } drain{this};
+            bool cancelled = false;
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T, callbacks)) {
+                       off, hist, next_ptr, next_T, callbacks, cancelled)) {
+                if (cancelled) { discard(callbacks.engram_cost); return true; }
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
+            if (callbacks.yield_pending && callbacks.yield_pending()) discard(callbacks.engram_cost);
             drain.owner = nullptr;
             if (callbacks.progress) callbacks.progress(off + T);
             if (callbacks.stop && callbacks.stop()) {
-                finish_reads(ahead_);
-                ahead_ = EngramReads{};
+                discard(callbacks.engram_cost);
                 break;
             }
         }
@@ -507,8 +513,8 @@ private:
     }
 
     // Reads into the set `other` does not hold.
-    void issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
-                     const std::vector<int32_t>& hist) {
+    bool issue_reads(EngramReads& r, const EngramReads& other, const int32_t* tokens, int T, int64_t pos0,
+                     const std::vector<int32_t>& hist, const std::function<bool()>& stop) {
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
         finish_reads(r);
@@ -517,7 +523,7 @@ private:
         r.hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
         r.set = other.set == 0 ? 1 : 0;
         r.tickets.assign(en.layers.size(), {});
-        r.open.assign(en.layers.size(), 1);
+        r.open.assign(en.layers.size(), 0);
         int32_t prev[8] = {0};
         const int np = en.hash.n_gram - 1;
         for (int j = 0; j < np; ++j) {
@@ -525,21 +531,44 @@ private:
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
         for (size_t k = 0; k < en.layers.size(); ++k) {
+            if (stop && stop()) return false;
             std::vector<int32_t> ids((size_t) T * n_cols);
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k), sorted_window);
+            if (stop && stop()) return false;
+            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k), sorted_window, stop);
+            r.open[k] = 1;
+            if (stop && stop()) return false;
 #ifdef __linux__
             // A speculative read is not a sample. Move the existing buffer with its ticket.
             if (en.layers.size() == 2 && n_cols == 24 && ngram::cr11::recorder()) r.logical[k] = std::move(rows);
 #endif
         }
+        return true;
     }
 
-    void finish_reads(EngramReads& r) {
+    void withdraw(EngramReads& r) {
+        for (size_t k = 0; k < r.open.size(); ++k)
+            if (r.open[k]) m_.engram_reader().cancel(r.tickets[k]);
+    }
+
+    bool collect_ticket(ngram::PleReader::Ticket ticket, std::string& err, model::EngramCost* cost) {
+        ngram::PleReader::Cost stats{};
+        const auto t = std::chrono::steady_clock::now();
+        const bool ok = m_.engram_reader().collect(ticket, err, true, cost ? &stats : nullptr);
+        if (cost) {
+            cost->exposed_us += 1000 * ms_since(t, std::chrono::steady_clock::now());
+            cost->io_us += stats.io_us;
+            cost->dedup_hits += stats.dedup_hits;
+            cost->coalesced_reads += stats.coalesced_reads;
+        }
+        return ok;
+    }
+
+    void finish_reads(EngramReads& r, model::EngramCost* cost = nullptr) {
         std::string ignored;
         for (size_t k = 0; k < r.open.size(); ++k)
-            if (r.open[k]) m_.engram_reader().collect(r.tickets[k], ignored);
+            if (r.open[k]) collect_ticket(r.tickets[k], ignored, cost);
         r.open.clear();
     }
 
@@ -548,7 +577,8 @@ private:
     // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
     // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
     // the work waits on stage_free, the previous user of rows_all.
-    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t) {
+    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t,
+                      model::EngramCost* cost) {
         Card& cd = cd_[(size_t) card];
         core::OnDevice here(dev_[(size_t) card]);
         const size_t nr = (size_t) T * (size_t) n_cols;
@@ -556,7 +586,7 @@ private:
         float* const base = host_->engram_rows;
         cur.open[k] = 0;
         const auto io0 = std::chrono::steady_clock::now();
-        if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+        if (!collect_ticket(cur.tickets[k], err_, cost)) return false;
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
@@ -668,7 +698,7 @@ private:
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T, const model::PrefillCallbacks& callbacks) {
+               const int32_t* next, int next_T, const model::PrefillCallbacks& callbacks, bool& cancelled) {
         const auto& live = callbacks.live;
         const size_t n = (size_t) g_.n_embd;
         std::string err;
@@ -684,12 +714,47 @@ private:
             }
         } rollback{hist, hist_before, false};
 
+        // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
+        const EngramInfo& en = m_.pack().engram;
+        const int n_cols = en.hash.n_cols();
+        EngramReads cur;
+        struct Close {
+            PrefillImpl* s;
+            EngramReads* r;
+            model::EngramCost* cost;
+            ~Close() { s->finish_reads(*r, cost); }
+        } close_reads{this, &cur, callbacks.engram_cost};
+        const auto halt = [&] {
+            cancelled = true;
+            withdraw(cur);
+            withdraw(ahead_);
+            return false;
+        };
+        if (!en.layers.empty() && !embd) {
+            const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
+                if (callbacks.engram_cost) callbacks.engram_cost->prefetch_hits += ahead_.tickets.size();
+                cur = std::move(ahead_);
+                ahead_ = EngramReads{};
+            } else {
+                discard(callbacks.engram_cost);
+                if (!issue_reads(cur, ahead_, tokens, T, pos0, hist, callbacks.stop)) return halt();
+            }
+        }
+        // Start N before the embedding transfers, even when there is no authorized N+1.
+        const auto yielding = [&] { return callbacks.yield_pending && callbacks.yield_pending(); };
+        const auto poll = [&] {
+            if (callbacks.stop && callbacks.stop()) return true;
+            if (!ahead_.open.empty() && yielding()) discard(callbacks.engram_cost);
+            return false;
+        };
         // cur is free until the first layer. Upload each row once and expand it into x on the same stream.
         {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
             for (int t0 = 0; t0 < T; t0 += rows) {
+                if (poll()) return halt();
                 const int nt = std::min(rows, T - t0);
                 for (int i = 0; i < nt; ++i) {
                     const int t = t0 + i;
@@ -704,26 +769,14 @@ private:
         }
         hist.insert(hist.end(), tokens, tokens + T);
 
-        // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
-        const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.hash.n_cols();
-        EngramReads cur;
-        struct Close {
-            PrefillImpl* s;
-            EngramReads* r;
-            ~Close() { s->finish_reads(*r); }
-        } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
-            const uint64_t cur_hash = prefill_detail::engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
-            if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
-                cur = std::move(ahead_);
-                ahead_ = EngramReads{};
-            } else {
-                finish_reads(ahead_);
-                ahead_ = EngramReads{};
-                issue_reads(cur, ahead_, tokens, T, pos0, hist);
+        if (!en.layers.empty() && !embd && next && next_T > 0 && !yielding() &&
+            (!sorted_window || pos0 + T + next_T <= sorted_window->end)) {
+            // Never revoke N while submitting N+1 on a cooperative yield.
+            const auto skip = [&] { return (callbacks.stop && callbacks.stop()) || yielding(); };
+            if (!issue_reads(ahead_, cur, next, next_T, pos0 + T, hist, skip)) {
+                if (callbacks.stop && callbacks.stop()) return halt();
+                discard(callbacks.engram_cost);
             }
-            if (next && next_T > 0 && (!sorted_window || pos0+T+next_T<=sorted_window->end)) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
@@ -755,7 +808,17 @@ private:
             return en.layers.size();
         };
         const auto stage_one = [&](size_t k) -> bool {
-            if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+            if (callbacks.stop || callbacks.yield_pending) {
+                const auto started = std::chrono::steady_clock::now();
+                // poll() may drain speculative work: that wall time belongs to this wait only once.
+                const double prior = callbacks.engram_cost ? callbacks.engram_cost->exposed_us : 0;
+                const bool ready = m_.engram_reader().wait_ready(cur.tickets[k], poll);
+                const auto elapsed = ms_since(started, std::chrono::steady_clock::now());
+                timing.io += elapsed;
+                if (callbacks.engram_cost) callbacks.engram_cost->exposed_us = prior + 1000 * elapsed;
+                if (!ready || poll()) return halt();
+            }
+            if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing, callbacks.engram_cost)) return false;
             staged[k] = 1;
             return true;
         };
@@ -794,6 +857,7 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            if (poll()) return halt();
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);

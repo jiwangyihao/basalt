@@ -294,6 +294,19 @@ Flow SessionRequest::read_to(int64_t to) {
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
     // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
+    // Only the admitting request consumes its BSTOP. Idle polls avoid the input mutex.
+    const int reading_slot = runtime_.admit_slot >= 0 ? runtime_.admit_slot : runtime_.solo_slot;
+    auto read_stop = [this, reading_slot, seen = uint64_t{0}]() mutable {
+        if (runtime_.halted()) return true;
+        const auto epoch = runtime_.batch_stop_epoch.load(std::memory_order_acquire);
+        if (reading_slot < 0 || seen == epoch) return false;
+        std::unique_lock<std::mutex> lock(runtime_.in_mu, std::try_to_lock);
+        if (!lock) return false;
+        seen = epoch;
+        if (!admission_stop(runtime_.in_lines, reading_slot)) return false;
+        runtime_.stop_req.store(true);
+        return true;
+    };
     const bool yieldable = rt_.session().prefill_yieldable();
     const bool first_turn_resumed = prompt_first_windows_before_resume(
         at == read_from, resumed_partial, yieldable, rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
@@ -304,7 +317,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                          rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
-        if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
+        if (!prompt_first_windows(rt_.bs, read_stop,
                                   [&] { return prompt_first_turn_takes_lines(first_turn_resumed, yieldable) ? rt_.prompt_window_ready()
                                                                                                    : rt_.read_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -401,6 +414,7 @@ Flow SessionRequest::read_to(int64_t to) {
     bool on_grid = false, between = false, ran = false;   // the last text chunk's
     Clock::time_point chunk_start{};
     while (at < to) {
+        if (read_stop()) { cancelled = true; return Flow::quit; }
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
         const bool coalesce_mixed = mixed_capable && has_block_in_span &&
@@ -411,6 +425,13 @@ Flow SessionRequest::read_to(int64_t to) {
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
         pr.sampled_until = &sampled_until_;
+        pr.engram_cost = &engram_cost;
+        if (reading_slot >= 0 && runtime_.o.prompt_cache > 0) {
+            pr.yield_pending = [this, want = "BYIELD " + std::to_string(reading_slot)] {
+                std::unique_lock<std::mutex> lk(runtime_.in_mu, std::try_to_lock);
+                return lk && std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want) != runtime_.in_lines.end();
+            };
+        }
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             kv_progress.complete = base + k;   // chunk end, never the speculative live tick
@@ -425,7 +446,7 @@ Flow SessionRequest::read_to(int64_t to) {
             live_ms_ = ms;
             progress_line("PL", base + k);
         };
-        pr.stop = [this] { return runtime_.halted(); };
+        pr.stop = read_stop;
         if (coalesce_mixed) {
             std::vector<basalt::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
@@ -615,7 +636,7 @@ Flow SessionRequest::read_to(int64_t to) {
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
+                    if (!prompt_decode_windows(start, [&] { return !read_stop() && rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);
@@ -699,7 +720,7 @@ Flow SessionRequest::read_to(int64_t to) {
     if (stride && on_grid && (ran || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
     if (stride && between) {
         mark_first_phase(FirstTokenTiming::Other);
-        if (!prompt_decode_windows(chunk_start, [&] { return rt_.read_window_ready(); },
+        if (!prompt_decode_windows(chunk_start, [&] { return !read_stop() && rt_.read_window_ready(); },
                                    [&] { return rt_.next_batch_window(); })) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);

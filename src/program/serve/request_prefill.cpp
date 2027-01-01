@@ -142,10 +142,10 @@ Flow Request::read_prompt() {
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     const bool leased = keeper_enabled();
-    kv_progress = {read_from, read_from};
+    kv_progress = keeper_resume(read_from, partial_keeper_last);
     // Finish the window at the cancellation threshold; preserve every subsequent chunk until publication.
     if (leased)
-        for (int64_t cut = read_from + kv_progress.cancel_step; cut < n - 1; cut += kv_progress.cancel_step)
+        for (int64_t cut = kv_progress.last + kv_progress.cancel_step; cut < n - 1; cut += kv_progress.cancel_step)
             stops.push_back(cut);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
@@ -201,9 +201,12 @@ Flow Request::read_prompt() {
             if (flow != Flow::proceed && flow != Flow::quit) return flow;
             if (leased) {
                 if (flow == Flow::proceed) kv_progress.complete = defer_read >= 0 ? defer_read : std::min(at, fold_p0);
-                const bool final = !cancelled && at == n - 1 && kv_progress.complete > kv_progress.last;
-                if ((final || kv_progress.due(cancelled)) && keeper_prefix(kv_progress.complete, true) > 0)
+                const bool yielded = yielded_at >= 0;
+                if (keeper_due(kv_progress, at == n - 1, cancelled, yielded) &&
+                    keeper_prefix(kv_progress.complete, true) == kv_progress.complete)
                     kv_progress.last = kv_progress.complete;
+                if (yielded && yielded_slot >= 0)
+                    runtime_.bs[(size_t) yielded_slot].partial_keeper_last = kv_progress.last;
             }
             if (flow == Flow::quit) break;
         }

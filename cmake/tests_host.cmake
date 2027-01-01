@@ -703,6 +703,21 @@ basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
 # The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
 set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+add_executable(keeper_admission_test tests/program/keeper_admission_test.cpp)
+target_include_directories(keeper_admission_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_cpu_test(NAME keeper_admission_test COMMAND keeper_admission_test)
+add_executable(ple_cancel_test tests/ngram/ple_cancel_test.cpp src/ngram/ple_reader.cpp)
+target_link_libraries(ple_cancel_test PRIVATE platform warnings Threads::Threads)
+target_include_directories(ple_cancel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(ple_cancel_test)
+basalt_cpu_test(NAME ple_cancel_test COMMAND ple_cancel_test)
+set_tests_properties(ple_cancel_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+add_executable(ple_prefetch_test tests/ngram/ple_prefetch_test.cpp src/ngram/ple_reader.cpp)
+target_link_libraries(ple_prefetch_test PRIVATE platform warnings Threads::Threads)
+target_include_directories(ple_prefetch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(ple_prefetch_test)
+basalt_cpu_test(NAME ple_prefetch_test COMMAND ple_prefetch_test)
+set_tests_properties(ple_prefetch_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 # A stdlib mirror of the serving core's split-pipeline teardown ordering: the real pipe is TU-local and
 # SessionRuntime needs a loaded model plus two cards, so the test re-creates the ownership graph itself.

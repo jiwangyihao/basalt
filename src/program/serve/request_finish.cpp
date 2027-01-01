@@ -124,6 +124,11 @@ Flow Request::complete() {
                 runtime_.live = c->ids;
                 runtime_.live_imgs = c->imgs;
                 runtime_.live_ok = true;
+                // Mid-layer aborts may leave only a mounted checkpoint exportable.
+                const auto mounted = static_cast<int64_t>(c->ids.size());
+                if (keeper_enabled() && keeper_rewind_due(kv_progress, mounted) &&
+                    keeper_prefix(mounted, true) == mounted)
+                    kv_progress.last = mounted;
             }
         }
     }
@@ -157,6 +162,19 @@ Flow Request::complete() {
         std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
+    const double queue_ms = queued_us < 0 ? -1.0 : static_cast<double>(queued_us) / 1000.0;
+    const double admit_ms = r0 < trace_start ? -1.0 : std::chrono::duration<double, std::milli>(r0 - trace_start).count();
+    if (!req_id.empty()) {
+        const double wall = std::chrono::duration<double, std::milli>(Clock::now() - trace_start).count();
+        basalt::log::info("basalt serve", "DONE req_id=%s queue_ms=%.3f admit_ms=%.3f prompt_ms=%.3f decode_ms=%.3f "
+                          "wall_ms=%.3f cancelled=%d engram_io_ms=%.3f engram_exposed_wait_ms=%.3f "
+                          "engram_dedup_hits=%llu engram_prefetch_hits=%llu engram_coalesced_reads=%llu", req_id.c_str(), queue_ms, admit_ms, prompt_ms, decode_ms,
+                          wall + std::max(0.0, queue_ms), int(cancelled),
+                          engram_cost.io_us / 1000, engram_cost.exposed_us / 1000,
+                          static_cast<unsigned long long>(engram_cost.dedup_hits),
+                          static_cast<unsigned long long>(engram_cost.prefetch_hits),
+                          static_cast<unsigned long long>(engram_cost.coalesced_reads));
+    }
     for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     // a request that yields or goes on in a batch slot: its slot prints the summary when the slot ends
     if (yielded_at < 0 && runtime_.admit_slot < 0)
@@ -242,6 +260,12 @@ Flow Request::complete() {
                 sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
+            sl.req_id = req_id;
+            sl.engram_cost = engram_cost;
+            sl.trace_start = trace_start;
+            sl.queue_ms = queue_ms;
+            sl.admit_ms = admit_ms;
+            sl.prompt_ms = prompt_ms;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
             sl.sum_hits = dc.hits;

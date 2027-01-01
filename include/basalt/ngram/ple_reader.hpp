@@ -9,8 +9,8 @@
 //     ...                                           // embedding, layer 0
 //     reader.collect(t);                            // before layer 1 reads the rows
 //
-// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
-// in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
+// `issue` also serves prefill: pass all 16 x N rows of a chunk; queued and in-flight pages are deduplicated,
+// adjacent pages share a read within the original `max_inflight` page budget, so a chunk's reads can run while the previous chunk
 // computes.
 //
 // The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
@@ -48,6 +48,11 @@ struct ReaderStats {
 struct Coalesced;
 class PleReader {
 public:
+    struct Cost {
+        double io_us = 0;           ///< sum of owned physical read latencies, not exposed wait
+        uint64_t dedup_hits = 0;    ///< same-page reuses, including other outstanding tickets
+        uint64_t coalesced_reads = 0;  ///< owned physical reads covering multiple pages
+    };
     struct Ticket {
         uint32_t id = 0;
     };
@@ -77,15 +82,20 @@ public:
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, const Coalesced* window=nullptr);
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, const Coalesced* window=nullptr,
+                 const std::function<bool()>& stop = {});
+    /// Withdraw only this ticket from queued pages. Always collect afterwards to drain submitted I/O.
+    void cancel(Ticket t);
     bool gather(Coalesced&, const int32_t*, size_t) const;
     bool coalesce(Coalesced&, const std::function<bool()>& stop = {});
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
-    bool collect(Ticket t, std::string& err, bool spin = true);
+    bool collect(Ticket t, std::string& err, bool spin = true, Cost* cost = nullptr);
     /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
     /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
     bool ready(Ticket t) const;
+    /// Wait for completion or caller-thread cancellation; the ticket remains owned by the caller.
+    bool wait_ready(Ticket t, const std::function<bool()>& stop) const;
 
     /// Keep the SSD awake while the table is in use (call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`

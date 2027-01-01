@@ -570,6 +570,17 @@ void Runtime::end_slot(int b, const char* fin) {
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+    if (!sl.req_id.empty()) {
+        const double wall = std::chrono::duration<double, std::milli>(Clock::now() - sl.trace_start).count();
+        basalt::log::info("basalt serve", "BDONE req_id=%s queue_ms=%.3f admit_ms=%.3f prompt_ms=%.3f decode_ms=%.3f "
+                          "wall_ms=%.3f cancelled=%d engram_io_ms=%.3f engram_exposed_wait_ms=%.3f "
+                          "engram_dedup_hits=%llu engram_prefetch_hits=%llu engram_coalesced_reads=%llu", sl.req_id.c_str(), sl.queue_ms, sl.admit_ms, sl.prompt_ms,
+                          sl.sum_ms + ms, wall + std::max(0.0, sl.queue_ms), int(std::strcmp(fin, "cancel") == 0),
+                          sl.engram_cost.io_us / 1000, sl.engram_cost.exposed_us / 1000,
+                          static_cast<unsigned long long>(sl.engram_cost.dedup_hits),
+                          static_cast<unsigned long long>(sl.engram_cost.prefetch_hits),
+                          static_cast<unsigned long long>(sl.engram_cost.coalesced_reads));
+    }
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);

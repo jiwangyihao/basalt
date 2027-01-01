@@ -8,6 +8,7 @@ import time
 from serve.engine.errors import EngineDied, EngineError
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
+from serve.engine.process_control import _WAKE
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
@@ -81,6 +82,8 @@ class EngineSlots:
                 if line is None:
                     return "gone", None
                 heard = time.monotonic()
+                if line is _WAKE:
+                    continue
                 if received is not None and line.startswith("BT "):
                     received += len(line.split()) - 2
                 if line.startswith("BDONE "):
@@ -321,14 +324,24 @@ class EngineSlots:
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, asked=None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: the tokens left to read, the
         whole prompt while the engine has not answered (`asked`, its key in held_tokens). `after_epoch`: this read gave way.
-        Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        Order queued reads by remaining work; never interrupt a long read for another long read."""
         entry = [plen, int(after_epoch is not None), asked, plen]
 
         def shorter() -> bool:      # a much shorter request waits (slot_cv held)
             return any(e is not entry and e[0] * 2 <= entry[0] for e in self.wait_lens)
 
-        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and self._behind_read(entry[0])
+        def eligible() -> bool:   # slot_cv held
+            if self._can_park():
+                # A parked request already has a slot. At capacity a newcomer may
+                # not hold it up waiting for a slot that only it can release.
+                pool = self.wait_lens
+                if all(self.slot_busy):
+                    parked = [e for e in pool if e[1]]
+                    if parked: pool = parked
+                # min is stable: identical remaining lengths retain arrival order.
+                first = min(pool, key=lambda e: e[0])
+                return first is entry
+            return not shorter() and (entry[1] or not self._behind_read(entry[0]))
         with self.slot_cv:
             self.waiting += 1
             if asked is not None:
@@ -343,12 +356,13 @@ class EngineSlots:
                 if not self.alive() and not getattr(self, "starting", False):
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
+                if cancel.is_set():
+                    return False
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
-                if turn and self.ctl.acquire(timeout=0.5):
-                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    turn = eligible()
+                if turn and self.ctl.acquire(timeout=0.05):
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = not eligible() or cancel.is_set()
                     if self.alive() and not getattr(self, "starting", False) and not behind:
                         acquired = True
                         break
@@ -356,7 +370,7 @@ class EngineSlots:
                     turn = False
                 if not turn:
                     with self.slot_cv:
-                        self.slot_cv.wait(timeout=0.5)
+                        self.slot_cv.wait(timeout=0.05)
                 if cancel.is_set():
                     return False
                 if time.monotonic() - beat >= 10.0:     # heartbeat every 10 s
@@ -365,8 +379,8 @@ class EngineSlots:
         finally:
             with self.slot_cv:
                 self.waiting = max(0, self.waiting - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                self.wait_lens[:] = [e for e in self.wait_lens if e is not entry]
+                self.slot_cv.notify_all()
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
@@ -396,8 +410,17 @@ class EngineSlots:
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
+    SHORT_READ_MAX = 32768  # unprocessed tokens, not total context length
+
+    def _can_park(self) -> bool:
+        return (getattr(self, "info", None) or {}).get("batch_yield") == 1
+
     def _behind_read(self, plen: int) -> bool:
         """Whether a prompt of this length waits for a read that gave way (slot_cv held)."""
+        if self._can_park():
+            # The SRPT turn was awarded before admission. Do not block the
+            # selected newcomer on a parked peer that just rejoined the queue.
+            return False
         return any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
 
     def _unread(self, plen: int) -> int:
@@ -417,8 +440,18 @@ class EngineSlots:
         one it will run in, and the one the read waits in if it holds none yet), and, once others have passed this read,
         within the `room` left (PASS_MIN)."""
         with self.slot_cv:
-            least = min((e[0] for e in self.wait_lens), default=0)
-            if (0 < least * 2 <= plen and sum(1 for b in self.slot_busy if not b) >= free and
+            available = sum(not busy for busy in self.slot_busy)
+            if self._can_park():
+                # A parked peer already owns its slot; a newcomer needs a free one.
+                least = min((e[0] for e in self.wait_lens if available >= free or (e[1] and available >= free - 1)),
+                            default=0)
+                if not 0 < least <= self.SHORT_READ_MAX:
+                    return 0
+                if plen > self.SHORT_READ_MAX:
+                    return least
+            else:
+                least = min((e[0] for e in self.wait_lens), default=0)
+            if (0 < least * 2 <= plen and (self._can_park() or available >= free) and
                     (room is None or max(least, self.PASS_MIN) <= room)):
                 return least
             return 0

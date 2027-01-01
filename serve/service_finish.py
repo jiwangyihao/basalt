@@ -4,6 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
+from serve.engine.request_trace import service_done
 from serve.service_core import done_line, prompt_tokens_seen, request_timings
 
 
@@ -123,6 +124,7 @@ class ServiceFinish:
         ft = st.get("first_token")
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
+        print(service_done(cancel, arrived, started, None if kv_refused == "admit" else admitted, now_done, last), flush=True)
         account.prom.record(
             finish=finish,
             ttft_s=(ft - arrived) if ft else None,

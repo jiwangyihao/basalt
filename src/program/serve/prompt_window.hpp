@@ -12,6 +12,19 @@
 
 namespace basalt::program::serve {
 
+// Only claim a stop for this admission, never one queued after a later generation.
+inline bool admission_stop(std::deque<std::string>& lines, int slot) {
+    const auto stop = "BSTOP " + std::to_string(slot);
+    for (auto it = lines.begin(); it != lines.end(); ++it) {
+        if (it->rfind("BGEN", 0) == 0 || it->rfind("SGEN", 0) == 0 || it->rfind("GEN", 0) == 0) break;
+        if (*it == stop) {
+            lines.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 /// A prompt may release control without consuming the serving loop's other commands.
 inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
     for (auto it = lines.begin(); it != lines.end();) {
@@ -104,15 +117,16 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
+/// Slow reads grant decode equal time, bounded to 32 windows so pending admissions still advance.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
     const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
-    do {
+    const auto elapsed = start - chunk_start;
+    const auto budget = elapsed >= std::chrono::milliseconds(250) ? elapsed : elapsed / 2;
+    for (int i = 0; i < 32 && (i == 0 || Clock::now() - start < budget); ++i) {
         if (!ready()) break;
         if (!next()) return false;
-    } while (Clock::now() - start < budget);
+    }
     return true;
 }
 

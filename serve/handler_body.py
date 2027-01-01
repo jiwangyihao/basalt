@@ -11,6 +11,7 @@ import threading
 import time
 
 from serve.engine.process import WakeEvent
+from serve.engine.request_trace import bind
 from serve.protocol import StreamCancelled, StreamClosed
 
 
@@ -554,6 +555,7 @@ def body_reading(shared):
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
                 self.cancel = WakeEvent()
+                bind(self.cancel, getattr(self, "_trace_id", None), getattr(self, "_trace_started", None))
                 self._watch_client(self.cancel)
             return self.cancel
 

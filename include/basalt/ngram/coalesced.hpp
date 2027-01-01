@@ -40,7 +40,8 @@ struct Coalesced {
     bool leased=false,valid=false;
     std::vector<uint32_t> slots;
     std::vector<uint8_t> data;
-    uint64_t pages=0,bytes=0,reads=0,access=0;
+    uint64_t pages=0,bytes=0,reads=0,access=0,merged_reads=0;
+    double io_us=0;
     int64_t end=0;
     ~Coalesced(){ if (leased) {
         if(table_rows) std::fprintf(stderr,"PLE_TOTAL unique_rows=%llu unique_pages=%llu table_rows=%llu table_pages=%llu probes=%llu hits=%llu\n",
@@ -60,6 +61,7 @@ struct Coalesced {
     }
     // Input is the packed physical slot, never the logical model row.
     bool fill(int source, uint64_t file_bytes,int gap_kib,int max_kib,int qd, const std::function<bool()>& stop = {}) {
+        io_us=0; merged_reads=0;
         valid=false; cancelled=false; halve=false; pages=bytes=reads=0; access=slots.size();
         if (!leased || slots.size()>limit || gap_kib<0 || gap_kib>1024 || max_kib<4 || max_kib>1024 || max_kib%4 || qd<1 || qd>32) return false;
         auto stopped = [&] {
@@ -89,6 +91,7 @@ struct Coalesced {
         data.resize(slots.size()*144);
         std::atomic<size_t> next{0}; std::atomic<bool> failed{false}; std::atomic<uint64_t> actual{0};
         std::atomic<size_t> completed{0};
+        std::atomic<uint64_t> io_ns{0}, merged{0};
         std::atomic<bool> abort_io{false};
         auto worker=[&]{
             std::unique_ptr<void,decltype(&std::free)> buf(std::aligned_alloc(4096,size_t(max_kib)*1024),&std::free);
@@ -97,6 +100,7 @@ struct Coalesced {
                 size_t j=next.fetch_add(1); if (j>=ranges.size()) break;
                 const Span r=ranges[j]; const size_t n=4096ull*(r.last-r.first+1);
                 ssize_t got;
+                const auto issued = std::chrono::steady_clock::now();
                 do {
                     if (abort_io || failed) return;
                     got=::pread(fd.n,buf.get(),n,off_t(r.first)*4096);
@@ -104,6 +108,8 @@ struct Coalesced {
                 if(got>0) actual+=uint64_t(got);
                 if (got!=(ssize_t)n) {failed=true;break;}
                 // Only completed, nonempty direct reads count; never beat on submission or retry.
+                io_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-issued).count();
+                if (r.last > r.first) ++merged;
                 ++completed;
                 basalt::core::progress_beat();
                 for(size_t k=r.begin;k<r.end;++k){
@@ -126,6 +132,7 @@ struct Coalesced {
         abort_io = cancelled || failed.load();
         for(auto& th:workers) th.join();
         bytes=actual.load(); reads=completed.load();
+        io_us=double(io_ns.load())/1000; merged_reads=merged.load();
         if (cancelled || stopped()) {
             std::vector<uint8_t>().swap(data);
             return false;

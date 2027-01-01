@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
-from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
+from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _attach_wake, _WAKE
+from .request_trace import trace_keys
 from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
 
@@ -121,7 +122,7 @@ class EngineBatch:
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
+            return keys + trace_keys(cancel) + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
             return not embeddings or self.info.get("prefill_yield_media") == 1
@@ -217,6 +218,7 @@ class EngineBatch:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         stop_sent = False
+        detach_cancel = lambda: None
         place = self.admission.arrive()   # this request's place in the line for KV room
         solo_again = 0
         whole, passed, passing = 0, 0, 0   # tokens this request had to read, of the reads that passed it, of the one passing now
@@ -388,7 +390,7 @@ class EngineBatch:
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=10.0)
+                                    self.slot_cv.wait(timeout=0.05)
                                     if cancel.is_set():
                                         return
                             if refresh:
@@ -425,7 +427,8 @@ class EngineBatch:
                             # PP/PL and DONE prompt_ms share a clock, rounded to different precisions.
                             elapsed = max(runs.state.read_ms, pp.get("ms", 0))
                             yielded_read = (runs.first[0] if runs.first else pp.get("cache", 0), reached, elapsed)
-                            passed += max(passing, self.PASS_MIN)
+                            if passing > 0:
+                                passed += max(passing, self.PASS_MIN)
                             self._release_control()
                             holding = False
                             with self.slot_cv:
@@ -478,7 +481,7 @@ class EngineBatch:
                             progress = self.progress
                             if progress:
                                 self._prefix_read(held, progress[0])
-                            if (not asked and can_yield() and not self._ends_soon(reading) and
+                            if (not asked and not cancel.is_set() and can_yield() and not self._ends_soon(reading) and
                                     (passing := self._shorter_waiting(self._unread(reading), pass_room()))):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
@@ -514,7 +517,7 @@ class EngineBatch:
                                 with self.slot_cv:
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         break
-                                    self.slot_cv.wait(timeout=1.0)
+                                    self.slot_cv.wait(timeout=0.05)
                                 if time.monotonic() - beat >= 10.0:
                                     beat = time.monotonic()
                                     yield None
@@ -565,9 +568,10 @@ class EngineBatch:
                 target = run.proc, run.wlock
                 clock = ProgressDeadline(self.silence_s)
                 pump = ProgressPump(run.slot_q[slot], clock, lambda: run.batch_progress)
+                detach_cancel = _attach_wake(cancel, run.slot_q[slot])
                 beat = time.monotonic()
                 while True:
-                    if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
+                    if not stop_sent and not going_solo and (cancel.is_set() or (stop_soon is not None and stop_soon.is_set())):
                         self._send(f"BSTOP {slot}", target=target)             # the windows under way still come, then BDONE
                         stop_sent = True
                     try:
@@ -576,6 +580,8 @@ class EngineBatch:
                         raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
                     if self._run is not run:
                         raise EngineDied("the engine restarted during the request")
+                    if line is _WAKE:
+                        continue
                     if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
                         if cancel.is_set() and not stop_sent:
                             self._send(f"BSTOP {slot}", target=target)
@@ -638,6 +644,7 @@ class EngineBatch:
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
                         if again:
+                            detach_cancel()
                             self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
                             # continue on the solo path
                             with self.slot_cv:
@@ -657,6 +664,7 @@ class EngineBatch:
                     runs.state.last = self._slot_result(runs.state.last, received, "error")
             raise
         finally:
+            detach_cancel()
             drain = None
             delivered = len(out) - run0 if phase == "solo" else len(out) - admit0 if phase == "admit" else 0
             try:

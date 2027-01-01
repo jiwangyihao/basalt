@@ -19,6 +19,7 @@ from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStar
 from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason)
 from serve.live import AnswerNowRefused
+from serve.engine.request_trace import new_id
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -202,6 +203,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """A chat response names its request id."""
             if self.live is not None:
                 self.send_header("X-Request-Id", self.live.id)
+            if getattr(self, "_trace_id", None):
+                self.send_header("X-Basalt-Request-Id", self._trace_id)
             if getattr(self, "_image_session", None):
                 self.send_header("X-Basalt-Image-Session", self._image_session)
             super().end_headers()
@@ -213,6 +216,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
             self._image_session = None
+            self._trace_id = None
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
@@ -311,7 +315,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 asked = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
             self.send_header("Access-Control-Allow-Headers", asked)
             self.send_header("Access-Control-Max-Age", "600")
-            self.send_header("Access-Control-Expose-Headers", "X-Request-Id, X-Basalt-Image-Session")
+            self.send_header("Access-Control-Expose-Headers", "X-Request-Id, X-Basalt-Request-Id, X-Basalt-Image-Session")
 
         def do_OPTIONS(self):
             # preflights carry no credentials, so no API key check
@@ -544,6 +548,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         @starting_guard
         def do_POST(self):
+            self._trace_id = new_id(self.headers.get("X-Request-Id"))
+            self._trace_started = time.monotonic()
             path = request_path(self.path)   # clients post /v1/messages?beta=true
             if not _serves(path, surface):
                 self._drain_body()

@@ -2,9 +2,12 @@
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/ngram/coalesced.hpp"
 
+#include <chrono>
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (r.stop && r.stop()) { end_prompt(); return {}; }
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
@@ -82,7 +85,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (win && r.pos+batched>win->end) {
                     std::vector<uint8_t>().swap(win->data); win->slots.clear(); win->valid=false;
                 }
-                if ((!win || !win->valid) && width && width<=48 && en.row_bytes==144 && en.hash.n_gram<=9 &&
+                const auto skip_window = [&] {
+                    return (r.stop && r.stop()) || (r.yield_pending && r.yield_pending());
+                };
+                if ((!win || !win->valid) && !skip_window() && width && width<=48 && en.row_bytes==144 && en.hash.n_gram<=9 &&
                     r.contiguous_text>=threshold && Coalesced::available()>=(11ull<<29)) {
                     try {
                         auto p=win ? win : std::make_shared<Coalesced>();
@@ -95,13 +101,24 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                             for(int j=0;j<np;++j){auto q=r.pos-np+j; if(q>=0 && q<(int64_t)hist_.size())prev[j]=hist_[q];}
                             bool valid=true;
                             for(size_t k=0;k<en.layers.size() && valid;++k){
-                                if (r.stop && r.stop()) { win.reset(); end_prompt(); return {}; }
+                                if (skip_window()) { valid = false; break; }
                                 engram_hash(en.hash,(int)k,r.tokens,n,r.pos,r.pos?prev:nullptr,ids.data());
                                 valid=m_.engram_reader().gather(*p,ids.data(),ids.size());
                             }
-                            if(valid && m_.engram_reader().coalesce(*p,r.stop)){ p->end=r.pos+n; win=p; break; }
-                            if (p->cancelled) { win.reset(); end_prompt(); return {}; }
-                            if(!valid || !p->halve) break;
+                            if (!valid) break;
+                            const auto start = std::chrono::steady_clock::now();
+                            const bool filled = m_.engram_reader().coalesce(*p, skip_window);
+                            if (auto* cost = r.engram_cost) {
+                                cost->exposed_us += std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - start).count();
+                                cost->io_us += p->io_us;
+                                cost->coalesced_reads += p->merged_reads;
+                                if (filled) cost->dedup_hits += p->access - p->slots.size();
+                            }
+                            if (filled) { p->end = r.pos + n; win = p; break; }
+                            // A yield drops speculative pages, not the current chunk.
+                            if (p->cancelled) { win.reset(); break; }
+                            if (!p->halve) break;
                         }
                     } catch (const std::bad_alloc&) { win.reset(); }
                 }
@@ -110,6 +127,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
+            if (r.stop && r.stop()) {
+                if (r.sorted_window) r.sorted_window->reset();
+                return prompt_failed({}, model::Status::Ok);  // drain partial layers; caller handles halt
+            }
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
@@ -303,6 +324,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     tap_features();
     kv_valid_ = std::min(kv_valid_, pos);
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
+    if (callbacks.stop && callbacks.stop()) return prompt_failed({}, model::Status::Ok);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
     return {};
